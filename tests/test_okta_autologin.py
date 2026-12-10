@@ -39,6 +39,7 @@ fake = types.ModuleType("okta_auth")
 fake.Cookie, fake.OktaSignInError = Cookie, SignInError
 sys.modules["okta_auth"] = fake
 import okta_autologin as oa  # noqa: E402
+REAL_CREDENTIALS = portal.credentials
 
 NOW = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
 
@@ -62,6 +63,7 @@ class Run(unittest.TestCase):
         self.calls, self.sent, self.pasted = [], [], []
         self.okta_alive, self.moodle_ok, self.error = False, False, None
         self.portal_ok, self.portal_renewed, self.portal_error = True, [], None
+        self.slept, self.portal_checks = [], 0
         self.patches = [
             patch.object(oa, "CREDS", self.creds), patch.object(oa, "DEVICE_TOKEN", d / "dt"),
             patch.object(oa, "STATE", d / "state.json"), patch.object(oa, "LOCK", d / "lock"),
@@ -77,6 +79,7 @@ class Run(unittest.TestCase):
             patch.object(portal, "credentials", lambda: {"apiKey": "k", "refreshToken": "r", "uid": "u"}),
             patch.object(portal, "fetch_events", self.fake_events),
             patch.object(portal, "renew_from_okta", self.fake_portal_renew),
+            patch.object(oa.time, "sleep", self.slept.append),
         ]
         for p in self.patches:
             p.start()
@@ -99,6 +102,7 @@ class Run(unittest.TestCase):
         return 0, {"session_alive": self.moodle_ok}
 
     def fake_events(self, cred=None):
+        self.portal_checks += 1
         if not self.portal_ok:
             raise portal.PortalAuthError("expired")
         return {}
@@ -191,18 +195,16 @@ class Run(unittest.TestCase):
         self.okta_alive = self.moodle_ok = True
         self.portal_ok, self.portal_error = False, portal.PortalAuthError("no")
         oa.run()
+        checks = self.portal_checks
         oa.run()
         self.assertEqual(len(self.portal_renewed), 1)  # waits an hour
-        st = oa.load_state()
-        st["portal_failed_at"] -= 3700
-        oa.save_state(st)
+        self.assertEqual(self.portal_checks, checks)  # and doesn't even ask the portal meanwhile
+        self.age("portal_failed_at", "portal_checked_at")
         oa.run()
         self.assertEqual(len(self.portal_renewed), 2)
         self.assertEqual(sum("学生门户" in m for m in self.sent), 1)
         self.portal_error = None
-        st = oa.load_state()
-        st["portal_failed_at"] -= 3700
-        oa.save_state(st)
+        self.age("portal_failed_at", "portal_checked_at")
         oa.run()
         self.assertNotIn("portal_error", oa.load_state())
 
@@ -233,6 +235,73 @@ class Run(unittest.TestCase):
         self.creds.unlink()
         self.assertEqual(oa.run(), 0)
         self.assertEqual((self.calls, self.sent, self.pasted), ([], [], []))
+
+    def age(self, *keys, by=3700):
+        st = oa.load_state()
+        for k in keys:
+            st[k] -= by
+        oa.save_state(st)
+
+    def test_portal_checked_at_most_hourly(self):
+        self.okta_file.write_text("sid=OLD; idx=I\n")
+        self.okta_alive = self.moodle_ok = True
+        oa.run()
+        oa.run()
+        oa.run()
+        self.assertEqual(self.portal_checks, 1)
+        self.age("portal_checked_at")
+        oa.run()
+        self.assertEqual(self.portal_checks, 2)
+
+    def test_status_does_not_touch_the_portal(self):
+        self.okta_file.write_text("sid=OLD; idx=I\n")
+        self.okta_alive = self.moodle_ok = True
+        self.assertEqual(oa.run(dry=True), 0)
+        self.assertEqual(self.portal_checks, 0)
+
+    def test_stop_cleared_when_new_credentials_hit_a_network_error(self):
+        self.error = "credentials_rejected"
+        oa.run()
+        os.utime(self.creds, (time.time() + 5, time.time() + 5))
+        self.error = "network"
+        oa.run()  # new credentials, transient failure
+        self.assertNotIn("stopped", oa.load_state())
+        self.age("failed_at")
+        self.error = None
+        self.assertEqual(oa.run(), 0)
+        self.assertEqual(len(self.calls), 3)  # retried after the hour, not stuck
+
+    def test_corrupt_portal_file_does_not_crash(self):
+        bad = Path(self.tmp.name) / "portal.json"
+        bad.write_text('{"apiKey": "k", "refre')  # half-written
+        self.okta_file.write_text("sid=OLD; idx=I\n")
+        self.okta_alive = self.moodle_ok = True
+        with patch.object(portal, "CRED_FILE", bad), patch.object(portal, "credentials", REAL_CREDENTIALS):
+            self.assertEqual(oa.run(), 0)
+        self.assertEqual(self.portal_renewed, ["sid=OLD; idx=I"])  # corrupt = signed out: renewed
+
+    def test_second_full_sign_in_waits_for_a_new_code(self):
+        self.assertEqual(oa.run(force=True), 0)
+        self.assertEqual(self.slept, [])
+        self.assertEqual(oa.run(force=True), 0)
+        self.assertEqual(len(self.slept), 1)
+        self.assertGreater(self.slept[0], 25)
+
+    def test_dotted_okta_cookie_domain_accepted(self):
+        orig = self.fake_sign_in
+
+        async def dotted(**kw):
+            res = await orig(**kw)
+            for c in res.okta_session:
+                c.domain = "." + c.domain
+            return res
+        with patch.object(fake, "sign_in", dotted):
+            self.assertEqual(oa.run(), 0)
+        self.assertEqual(self.okta_file.read_text().strip(), "sid=NEW; idx=I")
+
+    def test_expiry_without_time_zone_is_utc(self):
+        with patch.object(ontrack, "okta_session", lambda h: {"status": "ACTIVE", "expiresAt": "2026-12-11T00:00:00"}):
+            self.assertEqual(oa.okta_expiry("sid=X"), datetime(2026, 12, 11, tzinfo=timezone.utc))
 
     def test_loose_file_mode_is_refused(self):
         os.chmod(self.creds, 0o644)
@@ -316,6 +385,16 @@ class PortalFromOkta(unittest.TestCase):
         with self.assertRaises(portal.PortalAuthError):
             portal.renew_from_okta("sid=X", opener=self.opener(self.callback))
         self.assertEqual(portal.credentials()["refreshToken"], "old")
+
+
+
+class SharedFiles(unittest.TestCase):
+    def test_temp_names_are_per_process(self):
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "okta.cookie"
+            with patch.object(ontrack.os, "getpid", lambda: 4242), patch.object(ontrack.os, "replace") as rep:
+                ontrack._write_secret(target, "x")
+            self.assertEqual(rep.call_args[0][0].name, "okta.cookie.4242.tmp")
 
 
 if __name__ == "__main__":

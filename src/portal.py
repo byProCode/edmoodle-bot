@@ -53,12 +53,15 @@ class ExamsUnavailable(RuntimeError):
 def credentials() -> dict | None:
     if not CRED_FILE.exists():
         return None
-    data = json.loads(CRED_FILE.read_text())
-    return data if all(data.get(k) for k in ("apiKey", "refreshToken", "uid")) else None
+    try:
+        data = json.loads(CRED_FILE.read_text())
+    except (OSError, ValueError):  # unreadable or half-written: treat as signed out, never crash
+        return None
+    return data if isinstance(data, dict) and all(data.get(k) for k in ("apiKey", "refreshToken", "uid")) else None
 
 
 def _save(data: dict) -> None:
-    tmp = CRED_FILE.with_suffix(".tmp")
+    tmp = CRED_FILE.with_name(f"{CRED_FILE.name}.{os.getpid()}.tmp")  # per-process: monitor and autologin may both save
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as fh:
         json.dump({k: data[k] for k in ("apiKey", "refreshToken", "uid")}, fh)

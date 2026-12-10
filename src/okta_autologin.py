@@ -45,6 +45,8 @@ STATE = paths.ROOT / "data/okta-autologin.json"
 LOCK = paths.ROOT / "data/renew.lock"  # same lock as renew_recv: never race a Chrome push
 RENEW_BEFORE = timedelta(minutes=90)  # Okta's session can't be extended past 12 h: start a new one before it ends
 BACKOFF = 3600  # after a failure that isn't a rejected credential
+PORTAL_EVERY = 3600  # the portal check costs two requests: once an hour, like the monitor's exam check
+TOTP_STEP = 30  # never send the same one-time code twice: Okta rejects a reused code
 STOP_CODES = ("credentials_rejected", "passcode_rejected", "mfa_unsupported")
 
 
@@ -88,9 +90,10 @@ def write_secret(path: Path, text: str) -> None:
 def load_state(path: Path | None = None) -> dict:
     path = path or STATE
     try:
-        return json.loads(path.read_text())
+        st = json.loads(path.read_text())
     except (OSError, ValueError):
         return {}
+    return st if isinstance(st, dict) else {}
 
 
 def save_state(st: dict, path: Path | None = None) -> None:
@@ -120,9 +123,10 @@ def okta_expiry(cookie_header: str | None):
     if not info:
         return None
     try:
-        return datetime.fromisoformat(str(info.get("expiresAt")).replace("Z", "+00:00"))
+        until = datetime.fromisoformat(str(info.get("expiresAt")).replace("Z", "+00:00"))
     except ValueError:
         return None
+    return until if until.tzinfo else until.replace(tzinfo=timezone.utc)
 
 
 def moodle_alive() -> bool:
@@ -147,11 +151,20 @@ def portal_alive() -> bool | None:
 
 
 def renew_portal(st: dict, okta_header: str | None) -> str | None:
-    """Sign the portal in from the live Okta session when it is signed out. Returns a report line or None."""
+    """Sign the portal in from the live Okta session when it is signed out. Returns a report line or None.
+
+    Checks at most once an hour (and not at all while backing off after a failed renewal)."""
     import portal
-    if not okta_header or portal_alive() is not False:
+    now = time.time()
+    if not okta_header or now - st.get("portal_failed_at", 0) < BACKOFF:
         return None
-    if time.time() - st.get("portal_failed_at", 0) < BACKOFF:
+    if now - st.get("portal_checked_at", 0) < PORTAL_EVERY:
+        return None
+    alive = portal_alive()
+    if alive is None:  # portal unreachable: ask again next run
+        return None
+    st["portal_checked_at"] = now
+    if alive:
         return None
     try:
         portal.renew_from_okta(okta_header)
@@ -232,7 +245,7 @@ def install(res, full: bool) -> list[str]:
     lines = []
     if full:
         host = okta_host()
-        okta = header_of([c for c in res.okta_session if c.domain == host])
+        okta = header_of([c for c in res.okta_session if c.domain.lstrip(".") == host])
         until = okta_expiry(okta)
         if until is None:
             raise RuntimeError(f"signed in, but no live Okta session for {host} (IdP was {res.idp_host})")
@@ -284,22 +297,35 @@ def run(force: bool = False, dry: bool = False) -> int:
         return 1
     what = "full" if force else plan(now, until, moodle_ok)
     why_not = None if force else blocked(st, creds_mtime, time.time())
-    if dry:
+    if dry:  # reads nothing from the portal: its check would rotate and save the token
+        import portal
         print(json.dumps({"okta_until": until.isoformat() if until else None, "moodle_alive": moodle_ok,
-                          "portal_alive": portal_alive(), "plan": what, "blocked": why_not}, ensure_ascii=False))
+                          "portal_saved": portal.credentials() is not None,
+                          "portal_error": st.get("portal_error"), "plan": what, "blocked": why_not},
+                         ensure_ascii=False))
         return 0
     if what == "none" or why_not:
         if until is not None:  # Okta alive: a signed-out portal can still be renewed from it
-            renew_portal(st, okta_header)
-            save_state(st)
+            try:
+                renew_portal(st, okta_header)
+            finally:
+                save_state(st)
         return 0
+    if what == "full":  # same 30-second window as the last full sign-in: wait for a new code
+        wait = TOTP_STEP + 1 - (time.time() - st.get("full_at", 0))
+        if wait > 0:
+            time.sleep(wait)
     try:
         creds = read_creds() if what == "full" else None
+        if what == "full":
+            st["full_at"] = time.time()
         res = sign_in(creds, None if what == "full" else okta_header)
         lines = install(res, what == "full")
     except Exception as exc:
-        code = getattr(exc, "code", type(exc).__name__)
+        code = str(getattr(exc, "code", None) or type(exc).__name__)
         st.update(failed_at=time.time(), creds_mtime=creds_mtime, last_error=code)
+        if code not in STOP_CODES:
+            st.pop("stopped", None)  # an old stop must not outlive the credentials that caused it
         if code in STOP_CODES:
             st["stopped"] = code
             zh, en = STOP_REASON[code]
@@ -318,11 +344,16 @@ def run(force: bool = False, dry: bool = False) -> int:
         return 1
     first = not st.get("ok_at")
     st = {"ok_at": time.time(), "creds_mtime": creds_mtime, "last": what,
-          **{k: st[k] for k in ("portal_failed_at", "portal_error") if k in st}}
+          **{k: st[k] for k in ("full_at", "portal_failed_at", "portal_error", "portal_checked_at") if k in st}}
+    save_state(st)  # record the success before anything else can fail
     log("installed", f"{what}: " + "; ".join(lines))
     if what == "full":  # the new Okta session can renew the portal too
         okta_header = ontrack.OKTA_COOKIE.read_text().strip() if ontrack.OKTA_COOKIE.exists() else None
-    line = renew_portal(st, okta_header)
+    try:
+        line = renew_portal(st, okta_header)
+    except Exception as exc:
+        line = None
+        log("failed", f"portal: {type(exc).__name__}")
     if line:
         lines.append(line)
     save_state(st)

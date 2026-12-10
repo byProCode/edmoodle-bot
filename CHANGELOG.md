@@ -4,6 +4,18 @@ All notable changes to this project are listed here. Versions follow [Semantic V
 
 ## [Unreleased]
 
+## [1.1.1] — 2026-12-10
+
+### Fixed
+- Server-side sign-in: a "paused" mark from a rejected password no longer survives new credentials that then
+  hit a network error, so it can't get stuck paused.
+- A corrupt or half-written `portal.json` (or state file) no longer crashes the sign-in; it counts as signed out.
+- The student portal is checked at most once an hour, and `--status` no longer contacts it.
+- Two full sign-ins never reuse one TOTP code (Okta would reject it and pause the sign-in).
+- Okta cookies with a leading-dot domain are accepted; an expiry without a time zone is read as UTC.
+- Monitor and sign-in writing the same secret at once can no longer clash on a temp file, and an OnTrack renewal
+  no longer overwrites an Okta session that was replaced while it ran.
+
 ## [1.1.0] — 2026-12-10
 
 ### Added
@@ -55,7 +67,8 @@ First public release.
 - The bot only sends to and answers one private chat (chat id, sender id, optional username lock).
 - The Moodle session cookie is never sent to another host, including across redirects.
 
-[Unreleased]: https://github.com/byProCode/edmoodle-bot/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/byProCode/edmoodle-bot/compare/v1.1.1...HEAD
+[1.1.1]: https://github.com/byProCode/edmoodle-bot/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/byProCode/edmoodle-bot/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/byProCode/edmoodle-bot/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/byProCode/edmoodle-bot/releases/tag/v1.0.0

@@ -96,7 +96,7 @@ def credentials() -> dict[str, str] | None:
 
 
 def _write_secret(path: Path, text: str) -> None:
-    tmp = path.with_suffix(".tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")  # per-process: monitor and autologin may both write
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as fh:
         fh.write(text)
@@ -210,10 +210,12 @@ def renew_from_okta(base: str = BASE, timeout: int = 30, opener=None, jar=None) 
     SAML answer → OnTrack sets a new refresh_token cookie. No password, no MFA. Raises
     OnTrackAuthError when there is no Okta session on file or Okta wants a real sign-in.
     """
+    seen = None
     if jar is None:
         if not OKTA_COOKIE.exists():
             raise OnTrackAuthError("no Okta session on file")
-        jar = okta_jar(OKTA_COOKIE.read_text())
+        seen = OKTA_COOKIE.read_text()
+        jar = okta_jar(seen)
     opener = opener or urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
 
     def fetch(url: str, data: dict | None = None) -> tuple[str, str]:
@@ -278,8 +280,9 @@ def renew_from_okta(base: str = BASE, timeout: int = 30, opener=None, jar=None) 
     if fresh.expires:
         _write_secret(EXPIRY_FILE, datetime.fromtimestamp(fresh.expires, timezone.utc).isoformat())
     rotated = [f"{c.name}={c.value}" for c in jar if c.domain.lstrip(".").endswith(OKTA_HOST)]
-    if rotated:
-        _write_secret(OKTA_COOKIE, "; ".join(rotated))  # keep the shared Okta session alive
+    # keep the shared Okta session alive — unless someone (autologin, a Chrome push, /okta) replaced it meanwhile
+    if rotated and (seen is None or (OKTA_COOKIE.exists() and OKTA_COOKIE.read_text() == seen)):
+        _write_secret(OKTA_COOKIE, "; ".join(rotated))
     print("ontrack: login renewed via Okta", file=sys.stderr)
     return True
 

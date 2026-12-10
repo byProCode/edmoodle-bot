@@ -218,6 +218,30 @@ class OktaRenew(unittest.TestCase):
                 ontrack.access_token()  # tried moments ago: no Okta loop
             rn.assert_not_called()
 
+    def file_renew(self, op):
+        """renew_from_okta reading okta.cookie itself (no jar passed in), sharing its jar with the fake."""
+        with patch.object(ontrack, "okta_jar", lambda h, real=ontrack.okta_jar: op.jar.__dict__.update(
+                real(h).__dict__) or op.jar):
+            return ontrack.renew_from_okta(opener=op)
+
+    def test_okta_session_replaced_meanwhile_is_not_overwritten(self):
+        op = FakeOpener(ontrack.http.cookiejar.CookieJar())
+        real_open = op.open
+
+        def open_(req, timeout=None):
+            if req.full_url == ACS:  # autologin installs a fresh Okta session mid-renewal
+                self.okta.write_text("sid=FRESH; idx=new")
+            return real_open(req, timeout)
+        op.open = open_
+        self.assertTrue(self.file_renew(op))
+        self.assertEqual(self.okta.read_text(), "sid=FRESH; idx=new")
+
+    def test_okta_session_written_back_when_unchanged(self):
+        self.okta.write_text("sid=abc;idx=def")  # written back normalised
+        op = FakeOpener(ontrack.http.cookiejar.CookieJar())
+        self.assertTrue(self.file_renew(op))
+        self.assertEqual(sorted(self.okta.read_text().split("; ")), ["idx=def", "sid=abc"])
+
 
 if __name__ == "__main__":
     unittest.main()
