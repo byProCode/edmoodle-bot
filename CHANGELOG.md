@@ -4,6 +4,16 @@ All notable changes to this project are listed here. Versions follow [Semantic V
 
 ## [Unreleased]
 
+## [1.1.0] — 2026-12-10
+
+### Added
+- **Optional server-side sign-in** (`src/okta_autologin.py`, `scripts/okta-auth-setup.sh`,
+  `monash-okta-autologin.timer`): with your Okta username, password and TOTP secret stored on the server,
+  it signs in to Okta and Moodle by itself with [okta-auth](https://github.com/bunizao/okta-auth), renews
+  OnTrack, and renews a signed-out Moodle or student portal from the live Okta session. Off unless you set it up;
+  stops after a rejected password or code so the account is never locked.
+- The student portal can sign in again from a live Okta session (`portal.renew_from_okta`).
+
 ## [1.0.1] — 2026-12-03
 
 ### Fixed
@@ -45,6 +55,7 @@ First public release.
 - The bot only sends to and answers one private chat (chat id, sender id, optional username lock).
 - The Moodle session cookie is never sent to another host, including across redirects.
 
-[Unreleased]: https://github.com/byProCode/edmoodle-bot/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/byProCode/edmoodle-bot/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/byProCode/edmoodle-bot/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/byProCode/edmoodle-bot/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/byProCode/edmoodle-bot/releases/tag/v1.0.0

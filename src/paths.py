@@ -5,7 +5,9 @@ Everything lives under one directory, `$MONASH_MONITOR_HOME` (default `~/monash-
     app/      this repository (code in app/src, scripts in app/scripts)
     config/   config.json
     data/     state.sqlite3
-    secrets/  telegram.env, ontrack.env, okta.cookie, portal.json, calendar.token, keyring/ (all 0600)
+    secrets/  telegram.env, ontrack.env, okta.cookie, portal.json, calendar.token, keyring/,
+              okta-auth.env + okta-device-token (only with the optional okta_autologin; all 0600)
+    venv-okta/  okta-auth for the optional okta_autologin (scripts/okta-auth-setup.sh)
     files/    Moodle files archived by unit and week
 """
 

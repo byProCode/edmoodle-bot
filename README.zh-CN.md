@@ -45,6 +45,7 @@
 - **服务器健康** —— 硬盘、内存、交换区和 TLS 证书过期预警。
 - **可选的自动续期登录** —— 一个 Chrome 扩展加一个 Mac 后台程序，在服务器自己的登录过期时，把你浏览器里的
   Moodle / Okta / 学生门户登录交给服务器。
+- **可选：服务器自己登录** —— 或者让服务器用你的 Okta 密码和 TOTP 密钥自己登录（存在服务器上；默认不开）。
 - **只为主人服务** —— 机器人只向一个私聊发消息，也只回复这个私聊。
 
 ### 指令
@@ -67,7 +68,7 @@
 
 ```
 src/        Python 代码（monitor.py 负责检查，bot.py 负责指令，每个数据源一个模块）
-scripts/    脚本入口：run-once.sh、setup-telegram.sh、*-login.sh、renew-recv.sh、env.sh
+scripts/    脚本入口：run-once.sh、setup-telegram.sh、*-login.sh、renew-recv.sh、okta-auth*.sh、env.sh
 bin/        secret-tool：给没有密钥环的服务器用的文件版密钥环，供 moodle-cli 使用
 deploy/     systemd 服务文件，以及日历订阅可选的 nginx 配置
 examples/   config.example.json、telegram.env.example
@@ -197,6 +198,7 @@ Ed 和 Moodle 的登录信息留在两个命令行工具自己的缓存里。以
 | `monash-bot.service` | 指令机器人（长轮询，常驻运行） |
 | `monash-briefing@.service` + `monash-briefing-daily.timer` | 每天 07:30 早报 |
 | `monash-briefing-weekly.timer` | 每周日 20:00 下周概览 |
+| `monash-okta-autologin.service` + `.timer` | 可选，默认不开：[服务器自己登录](#服务器自己登录可选会保存你的密码) |
 
 ```bash
 sudo cp ~/monash-monitor/app/deploy/systemd/* /etc/systemd/system/
@@ -248,6 +250,37 @@ Chrome 扩展（renew/extension）──HTTP，只连 127.0.0.1──▶ Mac 后
 Ed 的 token 不在这套续期里；如果失效了，在服务器上运行 `edstem auth login`。如果你的 Moodle 不是
 `learning.monash.edu`，把 `renew/extension/manifest.json` 和 `background.js` 里的网址改掉。
 
+## 服务器自己登录（可选，会保存你的密码）
+
+除了用 Chrome 续期，还可以让服务器用 [okta-auth](https://github.com/bunizao/okta-auth)（MIT）自己登录 Monash：
+需要你的 Okta 用户名、密码和一个 TOTP 验证器密钥。`src/okta_autologin.py` 每 20 分钟检查一次，只在需要时动手：
+
+- **Okta 快到期**（剩不到 90 分钟，或者没有会话）：用密码 + TOTP 验证码完整登录一次，拿到新的 12 小时 Okta 会话
+  和 Moodle 会话，再用 Okta 会话续上 OnTrack。
+- **Okta 还有效、Moodle 掉线**：用 Okta 会话重新登录 Moodle，不需要密码和验证码。
+- **Okta 还有效、学生门户掉线**：走门户自己的 Okta 登录，再换成它的 Firebase 登录。
+- **密码或验证码被拒就停下**，直到凭据文件改过才再试，所以不会把 Okta 账号锁掉；其他失败等一小时再试。
+  每种问题只在 Telegram 通知一次。
+
+> [!WARNING]
+> 这会把你的 Monash **密码和 TOTP 密钥**存在服务器上（`secrets/okta-auth.env`，权限 600）。
+> 能读到这个文件、或者拿到服务器 root 权限的人，都能以你的身份登录，包括 Okta 后面的所有 Monash 服务。
+> 只在完全由你一个人控制的服务器上开启，并确认学校的规定允许这样做。不开这个功能，项目的其他部分照常工作。
+
+你的 Okta 账号需要绑定一个 **TOTP 验证器**（比如 Google Authenticator）：在 Okta 设置里添加 Google Authenticator，
+点 **Can't scan?** 就能看到密钥。不支持 Okta Verify 推送。okta-auth 需要 Python 3.11 或更高版本。
+
+```bash
+~/monash-monitor/app/scripts/okta-auth-setup.sh   # 把 okta-auth 装到 ~/monash-monitor/venv-okta，录入登录信息，试登录一次
+sudo cp ~/monash-monitor/app/deploy/systemd/monash-okta-autologin.* /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now monash-okta-autologin.timer
+~/monash-monitor/app/scripts/okta-autologin.sh --status   # 看下一步会做什么，不改动任何东西
+```
+
+它和 Chrome 续期共用 `data/renew.lock`，两者不会同时动手；日志写在 `data/renew.log`（类型 `auto`），不含登录值。
+要关掉：`sudo systemctl disable --now monash-okta-autologin.timer`，再删除 `secrets/okta-auth.env` 和
+`secrets/okta-device-token`；如果服务器曾经和别人共用过，顺便改一下 Okta 密码。Ed 的 token 不在这里面（它不会过期）。
+
 ## 安全设计
 
 - 只会运行 `moodle` 和 `edstem` 命令，每条都必须带 `--json`；已知的修改类操作（`submit`、`post`、`reply`、
@@ -259,6 +292,8 @@ Ed 的 token 不在这套续期里；如果失效了，在服务器上运行 `ed
 - 凭据文件权限都是 0600，从不写进日志；Telegram 出错时也不会打印带 token 的网址。
 - 可选的续期功能只会把你自己 Chrome 里的登录发到你自己的服务器：扩展只连 `127.0.0.1`，服务器上的密钥只能运行
   `scripts/renew-recv.sh`。
+- 可选的“服务器自己登录”是唯一会保存密码的功能。它自己解析凭据文件（不经过 shell），文件权限不是 600 就拒绝使用，
+  从不在日志或输出里显示这些值，密码或验证码被拒后就停下。
 
 ## 测试
 

@@ -1,0 +1,11 @@
+[Unit]
+Description=Check every 20 minutes whether the server needs to sign in to Monash again (optional)
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=20min
+RandomizedDelaySec=60
+Persistent=true
+
+[Install]
+WantedBy=timers.target

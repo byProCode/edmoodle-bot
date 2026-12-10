@@ -2,7 +2,8 @@
 
 Login is the portal's own Firebase session: secrets/portal.json holds
 {"apiKey", "refreshToken", "uid"} copied once from the signed-in portal tab
-(portal-login.sh). Each check exchanges the refresh token at Google's
+(portal-login.sh), or signed in again from a live Okta session (renew_from_okta, used by the
+optional okta_autologin.py). Each check exchanges the refresh token at Google's
 securetoken endpoint for a short-lived ID token (rotation is saved), then reads
 GET /api/student/userEvents and keeps only events with eventType == "exam".
 Nothing is written to the portal, and no grades, identity or class data is kept.
@@ -27,6 +28,12 @@ from i18n import t, weekday
 ORIGIN = "https://home.student.monash"
 EVENTS_URL = f"{ORIGIN}/api/student/userEvents?strict=false"
 TOKEN_URL = "https://securetoken.googleapis.com/v1/token"
+# Sign-in from a live Okta session, the way the portal page itself does it: its backend runs the Okta
+# authorization-code flow and hands back a Firebase custom token, exchanged at Google for the login.
+SSO_LOGIN_URL = f"{ORIGIN}/sso/authorization_code/login"
+CUSTOM_TOKEN_URL = f"{ORIGIN}/sso/authorization_code/firebase_custom_token"
+CUSTOM_SIGNIN_URL = "https://identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken"
+WEB_API_KEY = "AIzaSyAobRCA_WrVwH2oYf5FGhfS9OH75CeSaM4"  # the portal's public Firebase web key (served in its page; not a secret)
 SECRETS = paths.SECRETS
 CRED_FILE = SECRETS / "portal.json"
 UA = "Mozilla/5.0 (X11; Linux x86_64) monash-monitor"
@@ -58,9 +65,9 @@ def _save(data: dict) -> None:
     os.replace(tmp, CRED_FILE)
 
 
-def _http(req: urllib.request.Request, timeout: int = 30) -> tuple[int, dict, dict]:
+def _http(req: urllib.request.Request, timeout: int = 30, opener=None) -> tuple[int, dict, dict]:
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with (opener.open if opener else urllib.request.urlopen)(req, timeout=timeout) as resp:
             body = resp.read().decode() or "null"
             return resp.status, dict(resp.headers.items()), json.loads(body)
     except urllib.error.HTTPError as exc:
@@ -104,6 +111,64 @@ def fetch_events(cred: dict | None = None) -> dict:
         raise RuntimeError(f"portal events failed: HTTP {status}")
     return body
 
+
+
+def _jwt_claims(token) -> dict:
+    """Claims of a JWT (not verified: only to read our own uid from Google's reply)."""
+    import base64
+    try:
+        part = str(token).split(".")[1]
+        return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+    except Exception:
+        return {}
+
+
+def renew_from_okta(okta_header: str, timeout: int = 30, opener=None) -> dict:
+    """Sign in to the portal with a live Okta session (no password, no MFA) and save the new login.
+
+    Returns the saved {apiKey, refreshToken, uid}. PortalAuthError when Okta or the portal says no."""
+    import ontrack
+    opener = opener or urllib.request.build_opener(urllib.request.HTTPCookieProcessor(ontrack.okta_jar(okta_header)))
+    ua = {"User-Agent": ontrack.BROWSER_UA}
+    start = f"{SSO_LOGIN_URL}?redirect_uri={urllib.parse.quote(ORIGIN + '/', safe='')}"
+    try:
+        with opener.open(urllib.request.Request(start, headers=ua), timeout=timeout) as resp:
+            landed = resp.geturl()
+    except urllib.error.HTTPError as exc:
+        landed = exc.geturl() if urllib.parse.urlsplit(exc.geturl()).path.endswith("/callback") else None
+        if not landed:
+            raise RuntimeError(f"portal sign-in start failed: HTTP {exc.code}") from None
+    url = urllib.parse.urlsplit(landed)
+    q = urllib.parse.parse_qs(url.query)
+    if url.netloc != urllib.parse.urlsplit(ORIGIN).netloc or not url.path.endswith("/callback"):
+        raise PortalAuthError("Okta session not accepted (sent to the sign-in page)")
+    if q.get("error") or not q.get("code") or not q.get("state"):
+        raise PortalAuthError(f"Okta refused the portal: {(q.get('error') or ['no code'])[0]}")
+    hdr = {**ua, "Accept": "application/json", "Origin": ORIGIN, "Referer": landed}
+    status, _, body = _http(urllib.request.Request(
+        f"{CUSTOM_TOKEN_URL}?" + urllib.parse.urlencode({"code": q["code"][0], "state": q["state"][0],
+                                                         "isAccessingViaDemo": "false"}), headers=hdr),
+        timeout=timeout, opener=opener)
+    if status == 403:
+        raise PortalAuthError("portal refused this account (HTTP 403)")
+    custom = body.get("firebase_custom_token") if isinstance(body, dict) else None
+    if status != 200 or not custom:
+        raise RuntimeError(f"portal custom token failed: HTTP {status}")
+    old = credentials() or {}
+    key = old.get("apiKey") or WEB_API_KEY
+    status, _, tok = _http(urllib.request.Request(
+        f"{CUSTOM_SIGNIN_URL}?key={urllib.parse.quote(key)}", method="POST",
+        data=json.dumps({"token": custom, "returnSecureToken": True}).encode(),
+        headers={**ua, "Content-Type": "application/json", "Origin": ORIGIN, "Referer": ORIGIN + "/"}),
+        timeout=timeout)
+    uid = (tok.get("localId") or _jwt_claims(tok.get("idToken")).get("user_id")) if isinstance(tok, dict) else None
+    if status != 200 or not isinstance(tok, dict) or not tok.get("refreshToken") or not uid:
+        raise RuntimeError(f"portal Firebase sign-in failed: HTTP {status}")
+    if old.get("uid") and old["uid"] != uid:
+        raise PortalAuthError("Okta session belongs to another portal account")
+    cred = {"apiKey": key, "refreshToken": tok["refreshToken"], "uid": uid}
+    _save(cred)
+    return cred
 
 def _tz(data: dict) -> ZoneInfo:
     loc = str(data.get("timezoneLocation") or "").strip()

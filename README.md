@@ -55,6 +55,8 @@ submits or changes anything on Ed, Moodle, OnTrack or the portal.
 - **Server health** — disk, memory, swap and TLS certificate expiry alerts.
 - **Optional automatic login renewal** — a Chrome extension and a small Mac agent hand your browser's
   Moodle / Okta / portal logins to the server when its own have expired.
+- **Optional server-side sign-in** — or the server signs in by itself with your Okta password and TOTP
+  secret (stored on the server; off unless you set it up).
 - **Owner only** — the bot only ever sends to, and only answers, one private chat.
 
 ### Commands
@@ -77,7 +79,7 @@ submits or changes anything on Ed, Moodle, OnTrack or the portal.
 
 ```
 src/        the Python code (monitor.py = checks, bot.py = commands, one module per source)
-scripts/    shell entry points: run-once.sh, setup-telegram.sh, *-login.sh, renew-recv.sh, env.sh
+scripts/    shell entry points: run-once.sh, setup-telegram.sh, *-login.sh, renew-recv.sh, okta-auth*.sh, env.sh
 bin/        secret-tool, a file-backed keyring stand-in for moodle-cli on headless servers
 deploy/     systemd units and an optional nginx config for the calendar feed
 examples/   config.example.json, telegram.env.example
@@ -209,6 +211,7 @@ The units in `deploy/systemd/` assume user `ubuntu` and `/home/ubuntu/monash-mon
 | `monash-bot.service` | The command bot (long-polling, always on) |
 | `monash-briefing@.service` + `monash-briefing-daily.timer` | Daily briefing at 07:30 |
 | `monash-briefing-weekly.timer` | Weekly preview on Sunday 20:00 |
+| `monash-okta-autologin.service` + `.timer` | Optional, off by default: [server signs in by itself](#server-signs-in-by-itself-optional-stores-your-password) |
 
 ```bash
 sudo cp ~/monash-monitor/app/deploy/systemd/* /etc/systemd/system/
@@ -263,6 +266,40 @@ To turn it off: delete that line from the server's `authorized_keys`, and on the
 The Ed token is not covered; if it stops working, run `edstem auth login` on the server. If your Moodle
 is not `learning.monash.edu`, edit the host in `renew/extension/manifest.json` and `background.js`.
 
+## Server signs in by itself (optional, stores your password)
+
+Instead of renewing logins from Chrome, the server can sign in to Monash on its own with
+[okta-auth](https://github.com/bunizao/okta-auth) (MIT): your Okta username, password and a TOTP
+authenticator secret. Every 20 minutes `src/okta_autologin.py` checks the logins and acts only when needed:
+
+- **Okta about to end** (under 90 minutes left, or none): one full sign-in with password + TOTP code. That
+  gives a new 12-hour Okta session and a Moodle session; the Okta session then renews OnTrack.
+- **Okta alive, Moodle signed out**: Moodle again from the Okta session, with no password and no code.
+- **Okta alive, student portal signed out**: the portal's own Okta sign-in, then its Firebase login.
+- A **rejected password or code stops it** until the credentials file changes, so Okta never locks the
+  account; any other failure waits an hour. Each problem is reported once on Telegram.
+
+> [!WARNING]
+> This keeps your Monash **password and TOTP secret** on the server, in `secrets/okta-auth.env` (mode 600).
+> Anyone who can read that file, or who gets root on the server, can sign in as you, including to every
+> other Monash service behind Okta. Only turn it on for a server you alone control, and check that your
+> university's rules allow it. Everything else in this project works without it.
+
+Your Okta account needs a **TOTP authenticator** (for example Google Authenticator) enrolled: in Okta's settings, add Google Authenticator and click **Can't scan?** to see the secret.
+Okta Verify push is not supported. okta-auth needs Python 3.11 or newer.
+
+```bash
+~/monash-monitor/app/scripts/okta-auth-setup.sh   # installs okta-auth in ~/monash-monitor/venv-okta, asks for your login, signs in once
+sudo cp ~/monash-monitor/app/deploy/systemd/monash-okta-autologin.* /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now monash-okta-autologin.timer
+~/monash-monitor/app/scripts/okta-autologin.sh --status   # what it would do next; changes nothing
+```
+
+It shares `data/renew.lock` with the Chrome renewal, so the two never race, and logs to `data/renew.log`
+(kind `auto`) without login values. To turn it off: `sudo systemctl disable --now monash-okta-autologin.timer`
+and delete `secrets/okta-auth.env` and `secrets/okta-device-token`; then change your Okta password if the
+server was ever shared. The Ed token is not covered (it does not expire).
+
 ## Safety model
 
 - Only `moodle` and `edstem` commands run, every one must ask for `--json`, and known mutation verbs
@@ -275,6 +312,9 @@ is not `learning.monash.edu`, edit the host in `renew/extension/manifest.json` a
 - Secrets are written with mode 0600 and never logged; Telegram errors never print the token URL.
 - The optional renewal chain only ever sends logins from your own Chrome to your own server: the extension
   talks to `127.0.0.1` only, and the server key is limited to `scripts/renew-recv.sh`.
+- The optional server-side sign-in is the one feature that stores a password. It reads the credentials file
+  itself (never through a shell), refuses it unless it is mode 600, never logs or prints the values, and stops
+  after a rejected password or code.
 
 ## Tests
 
