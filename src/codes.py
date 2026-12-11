@@ -48,6 +48,49 @@ class Code:
     source: str        # where it came from (for messages)
     posted: int        # epoch seconds of the source post (for the validity window)
     time: str | None = None  # class time printed in the row ("12:00pm"), used to cross-check the match
+    raw: str | None = None   # what OCR read, when `code` is a corrected reading of it (see readings)
+
+
+# Attendance codes never use I, O, 0 or 1 (none appears in any code staff type out), so one of them in a
+# code read from an image is a misread letter: Tesseract reads some fonts' "JJ" as "JI". Likeliest first.
+MISREADS = {"I": "JLT", "1": "JL7", "O": "QDC", "0": "QDC"}
+MAX_READINGS = 3
+IMAGE_TAGS = ("（图片）", " (image)")  # the source suffix of codes read from images, in either language
+
+
+def readings(code: str) -> list[str]:
+    """What an OCR-read code may really be, likeliest first; [code] when nothing in it is suspect."""
+    import itertools
+    spots = [i for i, ch in enumerate(code) if ch in MISREADS]
+    if not spots:
+        return [code]
+    out = []
+    for picks in sorted(itertools.product(*(range(len(MISREADS[code[i]])) for i in spots)), key=lambda p: (sum(p), p)):
+        chars = list(code)
+        for i, k in zip(spots, picks):
+            chars[i] = MISREADS[code[i]][k]
+        out.append("".join(chars))
+        if len(out) == MAX_READINGS:
+            break
+    return out
+
+
+def from_image(c: "Code") -> bool:
+    return any(c.source.endswith(tag) for tag in IMAGE_TAGS)
+
+
+def corrected(c: "Code") -> "Code":
+    """An image code holding a character codes never use: swap in the likeliest reading, keep OCR's in raw."""
+    if c.raw is None and from_image(c):
+        fixed = readings(c.code)[0]
+        if fixed != c.code:
+            c.raw, c.code = c.code, fixed
+    return c
+
+
+def other_readings(c: "Code") -> list[str]:
+    """The other likely readings of a corrected image code (empty when the code was read cleanly)."""
+    return [x for x in readings(c.raw) if x != c.code] if c.raw else []
 
 
 def norm_kind(kind: str) -> str:
@@ -238,7 +281,7 @@ def codes_from_images(urls: list[str], unit: str, source: str, posted: int, ref_
         for options in votes.values():
             ranked = sorted(options, key=lambda c: (-sum(o.code == c.code for o in options),
                                                     len(c.code) != 5, options.index(c)))
-            merged.append(ranked[0])
+            merged.append(corrected(ranked[0]))  # typed codes (parse_codes) are never rewritten
     return merged
 
 
@@ -271,9 +314,10 @@ def store_code(state, c: Code) -> bool:
     (an edited post re-scanned, the image re-read, a different date guess) is the old one, not new:
     never store or announce it a second time.
     """
+    mine = {c.code, c.raw} - {None}
     for (d,) in state.db.execute("SELECT data FROM items WHERE source='codes:found'"):
-        o = json.loads(d)
-        if (o.get("unit"), o.get("kind"), o.get("number"), o.get("code")) == (c.unit, c.kind, c.number, c.code):
+        o = corrected(Code(**json.loads(d)))  # a row stored before misreads were corrected still counts
+        if (o.unit, o.kind, o.number) == (c.unit, c.kind, c.number) and mine & ({o.code, o.raw} - {None}):
             return False
     state.put("codes:found", f"{c.unit}|{c.kind}|{c.number}|{c.day or ''}|{c.code}", asdict(c))
     return True
@@ -365,7 +409,7 @@ def fmt_code(c: Code, esc: Callable) -> str:
     when = " · ".join(x for x in (c.day, c.time) if x)
     return (t(f"🔑 <b>[签到码 {esc(c.unit)}]</b>", f"🔑 <b>[Attendance code {esc(c.unit)}]</b>")
             + f" {esc(c.kind.title())} {c.number:02d}"
-            f"{' · ' + esc(when) if when else ''} → <code>{esc(c.code)}</code>")
+            f"{' · ' + esc(when) if when else ''} → <code>{esc(c.code)}</code>" + misread_note(c, esc))
 
 
 def check_codes(cfg: dict, state, tz, run_json: Callable, units: list[dict], esc: Callable) -> list[str]:
@@ -388,7 +432,18 @@ def check_codes(cfg: dict, state, tz, run_json: Callable, units: list[dict], esc
 
 def stored_codes(state) -> list[Code]:
     rows = state.db.execute("SELECT data FROM items WHERE source='codes:found'").fetchall()
-    return [Code(**json.loads(r[0])) for r in rows]
+    return [corrected(Code(**json.loads(r[0]))) for r in rows]  # rows stored before the fix are corrected on read
+
+
+def misread_note(c: Code, esc: Callable) -> str:
+    """A line under a corrected image code: what OCR saw and what else it may be."""
+    if not c.raw:
+        return ""
+    alt = t("、", ", ").join(f"<code>{esc(x)}</code>" for x in other_readings(c))
+    return t(f"\n   <i>⚠️ 图片识别有歧义：原文读成 {esc(c.raw)}，已改成最可能的写法"
+             + (f"；也可能是 {alt}" if alt else "") + "。请对照原帖确认</i>",
+             f"\n   <i>⚠️ The image was hard to read: OCR saw {esc(c.raw)}, shown as the likeliest code"
+             + (f"; it may also be {alt}" if alt else "") + ". Check the original post</i>")
 
 
 def recent(state, tz, cfg: dict, days_back: int = 3, days_ahead: int = 7) -> list[Code]:
@@ -421,6 +476,6 @@ def summary(state, tz, cfg: dict, esc: Callable) -> str:
             out.append(f"\n<b>{esc(day)}</b>")
             last = day
         out.append(f"{esc(c.time or '')} {esc(c.unit)} {esc(c.kind.title())} {c.number:02d} → "
-                   f"<code>{esc(c.code)}</code>  <i>{esc(c.source)}</i>")
+                   f"<code>{esc(c.code)}</code>  <i>{esc(c.source)}</i>" + misread_note(c, esc))
     out.append(t("\n<i>只提醒，不会替你提交。</i>", "\n<i>Reminder only: nothing is submitted for you.</i>"))
     return "\n".join(out)

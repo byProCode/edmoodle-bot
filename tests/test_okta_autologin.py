@@ -91,7 +91,7 @@ class Run(unittest.TestCase):
 
     def fake_session(self, header):
         if "sid=NEW" in header or (self.okta_alive and header):
-            return {"status": "ACTIVE", "expiresAt": "2026-12-11T00:00:00.000Z"}
+            return {"status": "ACTIVE", "expiresAt": "2099-01-01T00:00:00.000Z"}
         return None
 
     def fake_moodle(self, args, stdin=None):

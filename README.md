@@ -44,7 +44,8 @@ submits or changes anything on Ed, Moodle, OnTrack or the portal.
   and a first-year WAM estimate (MPU units excluded).
 - **Attendance-code reminders** — finds attendance codes that staff post on Ed and Moodle (in text, or in
   table images read with OCR), pushes each new one, lists them with `/code` and in the briefings. It only
-  reminds you: it never opens the attendance site and never submits a code.
+  reminds you: it never opens the attendance site and never submits a code. A code read from an image with a
+  character codes never use (I, O, 0, 1) is corrected, and the message shows what OCR saw and the other readings.
 - **OnTrack** — task status changes, new tutor comments, target-date reminders, and a progress summary.
   The OnTrack login can renew itself from a saved Okta browser session.
 - **Exams** — exam timetable from the student portal: new or changed exams, removed exams, a 7-day and

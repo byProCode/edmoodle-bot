@@ -10,7 +10,9 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import codes
+import i18n
 import monitor
+import re
 
 TZ = ZoneInfo("Asia/Kuala_Lumpur")
 POSTED = int(datetime(2026, 11, 9, 8, tzinfo=TZ).timestamp())
@@ -182,6 +184,64 @@ class EditedPostRescan(unittest.TestCase):
         self.assertIsNone(codes.resolve_day_of_month(11, posted, tz=TZ))
         posted = int(datetime(2026, 11, 20, 11, 48, tzinfo=TZ).timestamp())
         self.assertEqual(codes.resolve_day_of_month(18, posted, tz=TZ), "2026-11-18")
+
+
+class OcrMisreads(unittest.TestCase):
+    """Codes never use I, O, 0 or 1: one in a code read from an image is a misread (e.g. "JJ" read as "JI")."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.st = monitor.State(Path(self.tmp.name) / "s.db")
+
+    def tearDown(self):
+        i18n.set_language("zh-CN")
+        self.st.db.close()
+        self.tmp.cleanup()
+
+    def image_code(self, text="Applied Friday, 30 Oct 05 10:00AM B4I2G"):
+        with patch.object(codes, "fetch_image", lambda u: b"x"), patch.object(codes, "ocr_texts", lambda d: [text, text]):
+            [c] = codes.codes_from_images(["https://x/i.png"], "ABC1002", "Moodle ABC1002（图片）", 1793000000, 2026, TZ)
+        return c
+
+    def test_readings(self):
+        self.assertEqual(codes.readings("H8JIR")[0], "H8JJR")
+        self.assertEqual(codes.readings("KBQXK"), ["KBQXK"])  # nothing suspect: left alone
+        self.assertLessEqual(len(codes.readings("I1O0I")), codes.MAX_READINGS)
+        self.assertEqual(codes.readings("H3O9P"), ["H3Q9P", "H3D9P", "H3C9P"])
+
+    def test_image_misread_is_corrected_typed_code_is_not(self):
+        c = self.image_code()
+        self.assertEqual((c.code, c.raw), ("B4J2G", "B4I2G"))
+        self.assertEqual(codes.other_readings(c), ["B4L2G", "B4T2G"])
+        [typed] = codes.parse_codes("Applied Friday, 30 Oct 05 10:00AM B4I2G", "ABC1002", "Ed", 1793000000, 2026, TZ)
+        self.assertEqual((typed.code, typed.raw, codes.other_readings(typed)), ("B4I2G", None, []))
+
+    def test_push_and_code_list_explain_the_guess(self):
+        c = self.image_code()
+        self.assertTrue(codes.store_code(self.st, c))
+        push = codes.fmt_code(c, monitor.esc)
+        self.assertIn("<code>B4J2G</code>", push)
+        self.assertIn("B4I2G", push); self.assertIn("B4L2G", push); self.assertIn("B4T2G", push)
+        self.assertIn("图片识别有歧义", push)
+        i18n.set_language("en")
+        self.assertIn("may also be", codes.fmt_code(c, monitor.esc))
+        self.assertIsNone(re.search(r"[一-鿿]", codes.fmt_code(c, monitor.esc).replace("（图片）", "")))
+        with patch.object(codes, "datetime", wraps=datetime) as dt:
+            dt.now.return_value = datetime(2026, 10, 30, 9, 0, tzinfo=TZ)
+            listing = codes.summary(self.st, TZ, {}, monitor.esc)
+        self.assertIn("B4J2G", listing); self.assertIn("may also be", listing)
+        clean = codes.Code(unit="ABC1002", kind="applied", number=6, code="K7Q2M", day=None,
+                           source="Moodle ABC1002 (image)", posted=1, time=None)
+        self.assertNotIn("⚠️", codes.fmt_code(clean, monitor.esc))
+
+    def test_old_stored_misread_is_corrected_and_not_announced_again(self):
+        self.st.put("codes:found", "ABC1002|applied|5|2026-10-30|B4I2G", {
+            "unit": "ABC1002", "kind": "applied", "number": 5, "code": "B4I2G", "day": "2026-10-30",
+            "source": "Moodle ABC1002（图片）", "posted": 1793000000, "time": "10:00am"})
+        [old] = codes.stored_codes(self.st)
+        self.assertEqual((old.code, old.raw), ("B4J2G", "B4I2G"))
+        self.assertFalse(codes.store_code(self.st, self.image_code()))  # the same image re-read: not new
+        self.assertEqual(len(codes.stored_codes(self.st)), 1)
 
 
 if __name__ == "__main__":

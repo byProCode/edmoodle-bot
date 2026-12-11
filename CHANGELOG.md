@@ -4,6 +4,13 @@ All notable changes to this project are listed here. Versions follow [Semantic V
 
 ## [Unreleased]
 
+### Fixed
+- Attendance codes read from images: codes never use I, O, 0 or 1, so a code OCR read with one of them
+  (e.g. "JJ" read as "JI") is corrected to the likeliest real code. The push and `/code` show what OCR saw and
+  the other likely readings, and the briefings flag the code; codes typed in a post are never changed.
+  Codes stored before this fix are corrected when read and are not announced again.
+- A test with a fixed expiry date (11 Dec 2026) started failing on that day; it now uses a date far ahead.
+
 ## [1.1.1] — 2026-12-10
 
 ### Fixed

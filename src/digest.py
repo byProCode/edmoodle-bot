@@ -500,7 +500,9 @@ def briefing(kind: str, state, tz, esc: Callable, live_due: list[dict] | None = 
             if found:
                 parts.append(tr("🔑 <b>签到码</b>\n", "🔑 <b>Attendance codes</b>\n") + "\n".join(
                     f"• {esc(c.day or '')} {esc(c.time or '')} {esc(c.unit)} {esc(c.kind.title())} {c.number:02d} → "
-                    f"<code>{esc(c.code)}</code>" for c in found))
+                    f"<code>{esc(c.code)}</code>"
+                    + (tr("  <i>⚠️ 图片识别可能有误，详见 /code</i>", "  <i>⚠️ read from an image, may be wrong: see /code</i>")
+                       if c.raw else "") for c in found))
         except Exception:
             pass
 
