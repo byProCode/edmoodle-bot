@@ -155,6 +155,7 @@ Ed and Moodle credentials stay inside the CLIs' own caches. Never commit any of 
 | `language` | `zh-CN` | Language of every Telegram message: `en` (English) or `zh-CN` (Simplified Chinese) |
 | `timezone` | `Asia/Kuala_Lumpur` | Time zone for all times shown |
 | `error_alert_hours` | `6` | Repeat an error alert at most this often |
+| `outage_minutes` | `30` | Report a slow or unreachable site only after it has failed for this long (`0` = at once). Login problems are always reported at once |
 | `preview_chars` | `700` | Length of the quoted post body (announcements get twice this) |
 | **`ed`** | | |
 | `ed.enabled` | `true` | Watch Ed |

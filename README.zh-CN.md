@@ -142,6 +142,7 @@ Ed 和 Moodle 的登录信息留在两个命令行工具自己的缓存里。以
 | `language` | `zh-CN` | 所有 Telegram 消息的语言：`zh-CN`（简体中文）或 `en`（英文） |
 | `timezone` | `Asia/Kuala_Lumpur` | 所有时间按这个时区显示 |
 | `error_alert_hours` | `6` | 同一个错误最多每隔这么多小时提醒一次 |
+| `outage_minutes` | `30` | 网站变慢或连不上，持续这么多分钟才提醒（`0` 表示立即提醒）；登录失效总是立即提醒 |
 | `preview_chars` | `700` | 帖子正文预览长度（公告是它的两倍） |
 | **`ed`** | | |
 | `ed.enabled` | `true` | 是否监控 Ed |

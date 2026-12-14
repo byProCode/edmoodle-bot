@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
@@ -58,6 +59,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "language": "zh-CN",  # or "en": language of every Telegram message
     "timezone": "Asia/Kuala_Lumpur",
     "error_alert_hours": 6,
+    "outage_minutes": 30,  # a site that is briefly slow or down is only reported once it stays that way
     "preview_chars": 700,
     "ed": {"enabled": True, "region": "au", "units": "auto", "threads_limit": 30, "lessons": True, "images": True},
     "health": {"enabled": True, "domains": [], "cert_days": 14, "disk_pct": 85, "mem_mb": 200,
@@ -86,6 +88,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
 
 class AuthFailure(RuntimeError):
     pass
+
+
+class TemporaryFailure(RuntimeError):
+    """The site was slow, unreachable or answered 5xx: worth trying again."""
 
 
 # --------------------------------------------------------------------------- utils
@@ -189,7 +195,37 @@ def validate_command(command: list[str]) -> None:
         raise ValueError("Every command must include --json")
 
 
+TEMPORARY_RE = re.compile(r'"code":\s*"network"|HTTP (?:5\d\d|429)\b')
+RETRY_WAIT = 5
+MAX_RETRIES = 4  # per ten minutes: a run of slow answers must not push a check past its 10-minute limit
+_retries: list[float] = []
+
+
+def is_temporary(exc: BaseException) -> bool:
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code >= 500 or exc.code == 429
+    if isinstance(exc, (TemporaryFailure, TimeoutError, ConnectionError, urllib.error.URLError,
+                        subprocess.TimeoutExpired)):
+        return True
+    return isinstance(exc, RuntimeError) and not isinstance(exc, AuthFailure) and bool(TEMPORARY_RE.search(str(exc)))
+
+
 def run_json(command: list[str], timeout_seconds: int = 120) -> Any:
+    """Run a read-only CLI command; a network hiccup gets one more try."""
+    try:
+        return _run_json(command, timeout_seconds)
+    except TemporaryFailure:
+        now = time.time()
+        _retries[:] = [t for t in _retries if t > now - 600]
+        if len(_retries) >= MAX_RETRIES:
+            raise
+        _retries.append(now)
+        print(f"RETRY {' '.join(command[:3])}", file=sys.stderr)
+        time.sleep(RETRY_WAIT)
+        return _run_json(command, timeout_seconds)
+
+
+def _run_json(command: list[str], timeout_seconds: int) -> Any:
     validate_command(command)
     completed = subprocess.run(
         command, check=False, capture_output=True, text=True,
@@ -199,7 +235,8 @@ def run_json(command: list[str], timeout_seconds: int = 120) -> Any:
         raise AuthFailure(f"{command[0]}: authentication failed")
     if completed.returncode != 0:
         message = (completed.stderr.strip() or completed.stdout.strip() or "unknown error")
-        raise RuntimeError(f"{' '.join(command[:3])}: exit {completed.returncode}: {message[:300]}")
+        kind = TemporaryFailure if TEMPORARY_RE.search(message) else RuntimeError
+        raise kind(f"{' '.join(command[:3])}: exit {completed.returncode}: {message[:300]}")
     try:
         return json.loads(completed.stdout or "null")
     except json.JSONDecodeError as exc:
@@ -1078,6 +1115,7 @@ def monitor(config_path: Path, database_path: Path, dry_run: bool = False, only:
         try:
             section = {"preview_chars": cfg["preview_chars"], **section}
             lines.extend(fn(section, state, tz))
+            state.clear_flag(f"failing:{name}")
             state.commit()
             if state.flag(f"error:{name}"):
                 state.clear_flag(f"error:{name}")
@@ -1089,6 +1127,13 @@ def monitor(config_path: Path, database_path: Path, dry_run: bool = False, only:
             del POST_QUEUE[pq:], FILE_QUEUE[fq:]  # its albums/files were rolled back with it: re-queued next run
             failures += 1
             print(f"ERROR: {name}: {exc}", file=sys.stderr)
+            since = state.flag(f"failing:{name}")
+            if since is None:
+                state.set_flag(f"failing:{name}")
+                state.commit()
+            down = time.time() - since[1] if since else 0
+            if is_temporary(exc) and down < cfg["outage_minutes"] * 60:
+                continue  # nothing is lost: the next run reads what this one missed
             prev = state.flag(f"error:{name}")
             if prev is None or time.time() - prev[1] > cfg["error_alert_hours"] * 3600:
                 before = len(alerts)
@@ -1114,6 +1159,13 @@ def monitor(config_path: Path, database_path: Path, dry_run: bool = False, only:
                             tr("Moodle 登录已过期：在服务器运行 <code>scripts/moodle-login.sh</code>",
                                "The Moodle login has expired: run <code>scripts/moodle-login.sh</code> on the server"))
                     alerts.append(f"⚠️ {hint}")
+                elif is_temporary(exc):
+                    mins = max(1, int(down // 60))  # 0 only when outage_minutes is 0
+                    alerts.append(tr(f"⚠️ {name.capitalize()} 已经约 {mins} 分钟读不到（对方网站慢或网络不通）。"
+                                     "会继续自动重试，恢复后通知你。",
+                                     f"⚠️ {name.capitalize()} has been unreachable for about {mins} min (slow site or no network). "
+                                     "The bot keeps retrying and will tell you when it's back.")
+                                  + f"\n<code>{esc(str(exc)[:200])}</code>")
                 else:
                     alerts.append(f"⚠️ {name.capitalize()} " + tr("检查失败：", "check failed: ") + f"<code>{esc(str(exc)[:300])}</code>")
                 if len(alerts) > before:  # only a failure we told the user about earns a "recovered" note

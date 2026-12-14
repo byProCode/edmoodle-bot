@@ -2,6 +2,7 @@
   "language": "zh-CN",
   "timezone": "Asia/Kuala_Lumpur",
   "error_alert_hours": 6,
+  "outage_minutes": 30,
   "preview_chars": 700,
   "ed": {
     "enabled": true,

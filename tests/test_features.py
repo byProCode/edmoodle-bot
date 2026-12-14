@@ -1,7 +1,7 @@
 import _src  # noqa: F401  (puts src/ on sys.path)
-import os, tempfile, time, unittest
+import json, os, tempfile, time, unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import monitor, health, digest
 
 os.environ.setdefault("TELEGRAM_CHAT_ID", "123456789")
@@ -195,6 +195,85 @@ class AutoWeights(unittest.TestCase):
             st.put("moodle:grades", "b", {"unit": "ABC1003", "name": "Assessment 1 (Weight: 20%)", "grade": "6", "range": "0–10"})
             units, _ = digest.grade_summary(st, {})
             self.assertAlmostEqual(units[0]["mark"], 60.0); self.assertIn("20%", units[0]["basis"])
+
+
+NETWORK = '{"ok": false, "error": {"code": "network", "message": "Failed to reach the Ed API: timeout"}}'
+
+
+class ShortOutages(unittest.TestCase):
+    """A site that is briefly slow is retried, and only reported once it stays down."""
+    def done(self, code, out="", err=""):
+        return Mock(returncode=code, stdout=out, stderr=err)
+
+    def cli(self, *results):
+        monitor._retries.clear()
+        self.addCleanup(monitor._retries.clear)
+        return (patch.object(monitor.subprocess, "run", side_effect=list(results)),
+                patch.object(monitor.time, "sleep", lambda s: None))
+
+    def test_network_error_is_tried_once_more(self):
+        a, b = self.cli(self.done(1, err=NETWORK), self.done(0, "[1]"))
+        with a as run, b:
+            self.assertEqual(monitor.run_json(["edstem", "units", "--json"]), [1])
+            self.assertEqual(run.call_count, 2)
+
+    def test_other_errors_are_not_retried(self):
+        for bad, kind in ((self.done(3), monitor.AuthFailure), (self.done(5, err="Ed API error (HTTP 410): Gone"), RuntimeError)):
+            a, b = self.cli(bad)
+            with a as run, b, self.assertRaises(kind) as ctx:
+                monitor.run_json(["edstem", "units", "--json"])
+            self.assertFalse(monitor.is_temporary(ctx.exception))
+            self.assertEqual(run.call_count, 1)
+
+    def test_retries_are_capped(self):
+        a, b = self.cli(*[self.done(1, err=NETWORK)] * 40)
+        with a as run, b:
+            for _ in range(10):
+                with self.assertRaises(monitor.TemporaryFailure):
+                    monitor.run_json(["edstem", "units", "--json"])
+            self.assertEqual(run.call_count, 10 + monitor.MAX_RETRIES)
+
+    def test_which_errors_are_temporary(self):
+        import subprocess, urllib.error
+        http = lambda code: urllib.error.HTTPError("https://x.invalid", code, "x", {}, None)  # noqa: E731
+        for exc in (http(503), http(429), urllib.error.URLError("x"), TimeoutError(), ConnectionResetError(),
+                    subprocess.TimeoutExpired("edstem", 120), RuntimeError("OnTrack token exchange: HTTP 502")):
+            self.assertTrue(monitor.is_temporary(exc), repr(exc))
+        for exc in (http(404), monitor.AuthFailure("HTTP 503"), RuntimeError("invalid JSON"), KeyError("x")):
+            self.assertFalse(monitor.is_temporary(exc), repr(exc))
+
+    def run_checks(self, outcomes, **extra):
+        """One (minute, exception or None) per run of the Ed check; returns what was sent."""
+        start, sent = int(time.time()), []
+        off = {n: {"enabled": False} for n in ("moodle", "codes", "calendar", "health", "ontrack", "exams")}
+        with tempfile.TemporaryDirectory() as d:
+            cfg, db = Path(d) / "c.json", Path(d) / "s.db"
+            cfg.write_text(json.dumps({**off, **extra}))
+            st = monitor.State(db); st.set_flag("online"); st.commit(); st.db.close()
+            for minute, exc in outcomes:
+                with patch.object(monitor, "check_ed", side_effect=exc, return_value=[]), \
+                        patch.object(monitor.time, "time", lambda m=minute: start + m * 60), \
+                        patch.object(monitor, "telegram_send", sent.append), patch.object(monitor, "flush_posts", lambda dry: 0):
+                    monitor.monitor(cfg, db)
+        return sent
+
+    def test_a_flapping_site_stays_quiet(self):
+        down = monitor.TemporaryFailure("x")
+        self.assertEqual(self.run_checks([(0, down), (10, None), (20, down), (30, down), (40, None), (60, down)]), [])
+
+    def test_a_lasting_outage_is_reported_once_and_so_is_its_end(self):
+        down = monitor.TemporaryFailure("x")
+        outcomes = [(m, down) for m in range(0, 70, 10)] + [(70, None), (80, None)]
+        for lang, lasting, back in (("zh-CN", "30 分钟读不到", "已恢复正常"), ("en", "unreachable for about 30 min", "is working again")):
+            self.addCleanup(monitor.i18n.set_language, "zh-CN")
+            sent = self.run_checks(outcomes, language=lang)
+            self.assertEqual(len(sent), 2, sent)
+            self.assertIn(lasting, sent[0])
+            self.assertIn(back, sent[1])
+
+    def test_real_errors_are_reported_at_once(self):
+        self.assertIn("检查失败", self.run_checks([(0, RuntimeError("invalid JSON"))])[0])
+        self.assertIn("token 失效", self.run_checks([(0, monitor.AuthFailure("x"))])[0])
 
 
 class ErrorNames(unittest.TestCase):

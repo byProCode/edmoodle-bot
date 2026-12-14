@@ -4,6 +4,15 @@ All notable changes to this project are listed here. Versions follow [Semantic V
 
 ## [Unreleased]
 
+### Added
+- `outage_minutes` (default 30): how long a site may be slow or unreachable before you are told.
+
+### Fixed
+- A short Ed or Moodle outage no longer sends "check failed" and then "working again" every time. A network error,
+  HTTP 5xx or 429 from the CLI is tried once more after 5 seconds (at most 4 retries in 10 minutes), and an
+  outage is reported once, only after it has lasted `outage_minutes`. Login problems and other errors are still
+  reported at once.
+
 ## [1.1.2] — 2026-12-14
 
 ### Fixed
