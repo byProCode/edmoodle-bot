@@ -4,6 +4,8 @@ All notable changes to this project are listed here. Versions follow [Semantic V
 
 ## [Unreleased]
 
+## [1.1.2] — 2026-12-14
+
 ### Fixed
 - Attendance codes read from images: codes never use I, O, 0 or 1, so a code OCR read with one of them
   (e.g. "JJ" read as "JI") is corrected to the likeliest real code. The push and `/code` show what OCR saw and
@@ -81,7 +83,8 @@ First public release.
 - The bot only sends to and answers one private chat (chat id, sender id, optional username lock).
 - The Moodle session cookie is never sent to another host, including across redirects.
 
-[Unreleased]: https://github.com/byProCode/edmoodle-bot/compare/v1.1.1...HEAD
+[Unreleased]: https://github.com/byProCode/edmoodle-bot/compare/v1.1.2...HEAD
+[1.1.2]: https://github.com/byProCode/edmoodle-bot/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/byProCode/edmoodle-bot/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/byProCode/edmoodle-bot/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/byProCode/edmoodle-bot/compare/v1.0.0...v1.0.1
