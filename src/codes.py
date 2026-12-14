@@ -362,10 +362,13 @@ def collect_ed_codes(cfg: dict, state, run_json: Callable, units: list[dict], tz
     return found
 
 
+ANNOUNCE_DAYS = 14  # codes for older classes (an old post read late) are stored, not announced
+
+
 def collect_moodle_codes(cfg: dict, state, run_json: Callable, tz) -> list[Code]:
     """Codes in Moodle announcements (text or images), re-scanned when a post changes."""
     found: list[Code] = []
-    payload = run_json(["moodle", "news", "--json"])
+    payload = run_json(["moodle", "news", "--limit", "10", "--json"])  # the default is only 5
     items = payload.get("news", []) if isinstance(payload, dict) else payload if isinstance(payload, list) else []
     for n in items:
         post = n.get("post") if isinstance(n.get("post"), dict) else {}
@@ -385,7 +388,9 @@ def collect_moodle_codes(cfg: dict, state, run_json: Callable, tz) -> list[Code]
         codes = parse_codes(MOODLE_IMAGE_RE.sub(" ", body), unit, source, posted, ref_year, tz)
         if cfg.get("ocr", True):
             codes += codes_from_images(moodle_post_images(body), unit, source + t("（图片）", " (image)"), posted, ref_year, tz)
-        found += _store(state, codes)
+        oldest = datetime.now(tz).date() - timedelta(days=ANNOUNCE_DAYS)
+        found += [c for c in _store(state, codes)
+                  if (date.fromisoformat(c.day) if c.day else datetime.fromtimestamp(posted, tz).date()) >= oldest]
         state.put("codes:posts", key, {"stamp": stamp, "codes": len(codes)})
     return found
 

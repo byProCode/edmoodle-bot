@@ -9,6 +9,13 @@ All notable changes to this project are listed here. Versions follow [Semantic V
   (e.g. "JJ" read as "JI") is corrected to the likeliest real code. The push and `/code` show what OCR saw and
   the other likely readings, and the briefings flag the code; codes typed in a post are never changed.
   Codes stored before this fix are corrected when read and are not announced again.
+- Open tasks no longer show as finished when you have more than 20: moodle-cli returns 20 rows (5 announcements)
+  by default, and a task missing from the list counted as done. The bot now asks for up to 200 tasks and grades
+  and 10 announcements. If the task list is still cut off, tasks that were open stay open, and the briefings
+  use the last check instead.
+- An announcement over 7 days old, or an attendance code in a Moodle post for a class over 14 days ago, is
+  stored without a push when it is first seen.
+- Telegram connection errors in the log now include the HTTP status (never the URL, which holds the bot token).
 - A test with a fixed expiry date (11 Dec 2026) started failing on that day; it now uses a date far ahead.
 
 ## [1.1.1] — 2026-12-10

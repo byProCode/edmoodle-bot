@@ -143,6 +143,21 @@ def as_list(payload: Any) -> list[dict]:
     return []
 
 
+# moodle-cli returns at most 20 rows (5 announcements) unless told otherwise. A cut-off deadline list
+# looks like finished work: whatever is missing from it counts as done. Always ask for more.
+ROWS = ["--limit", "200"]
+NEWS_CMD = ["moodle", "news", "--limit", "10", "--json"]  # each row costs a page read on Moodle
+NEWS_MAX_AGE = 7 * 86400  # an older announcement seen for the first time is history, not news
+
+
+def due_list(days: int) -> tuple[list[dict], bool]:
+    """(open Moodle tasks, whether that is all of them)."""
+    payload = run_json(["moodle", "due", "--days", str(days), *ROWS, "--json"])
+    items = as_list(payload)
+    total = payload.get("total") if isinstance(payload, dict) else None
+    return items, not isinstance(total, int) or total <= len(items)
+
+
 def clean_text(text: Any) -> str:
     text = str(text or "").replace("\r", "")
     text = re.sub(r"\[image\]\s*\S+", "", text)  # images are sent with the post itself
@@ -549,8 +564,13 @@ def check_moodle(cfg: dict, state: State, tz: ZoneInfo) -> list[str]:
             print(f"WARN moodle keepalive: {exc}", file=sys.stderr)
 
     # Deadlines --------------------------------------------------------------
-    due_items = as_list(run_json(["moodle", "due", "--days", str(cfg.get("due_days", 30)), "--json"]))
-    state.set_flag("moodle:due_open", json.dumps([str(first(d, "id", "activity_id")) for d in due_items]))
+    due_items, complete = due_list(cfg.get("due_days", 30))
+    open_ids = {str(first(d, "id", "activity_id")) for d in due_items}
+    if not complete:  # a task missing from a cut-off list may still be open: keep what was open before
+        print(f"WARN moodle due: list cut off at {len(due_items)} rows", file=sys.stderr)
+        before = state.flag("moodle:due_open")
+        open_ids |= set(json.loads(before[0])) if before else set()
+    state.set_flag("moodle:due_open", json.dumps(sorted(open_ids)))
     records = []
     for d in due_items:
         key = str(first(d, "id", "activity_id", default=digest(d)))
@@ -590,8 +610,8 @@ def check_moodle(cfg: dict, state: State, tz: ZoneInfo) -> list[str]:
 
     # Announcements ------------------------------------------------------------
     if cfg.get("news", True):
-        records = []
-        for n in as_list(run_json(["moodle", "news", "--json"])):
+        records, posted = [], {}
+        for n in as_list(run_json(NEWS_CMD)):
             rid = first(n, "id", "discussion_id")
             title = first(n, "name", "subject", "title")
             if rid and title:
@@ -600,7 +620,10 @@ def check_moodle(cfg: dict, state: State, tz: ZoneInfo) -> list[str]:
                 records.append((str(rid), {"id": rid, "title": title, "unit": unit_short(first(n, "unit_code", "code")),
                                            "url": first(n, "url", "link"),
                                            "author": author, "body": first(post, "message_text", default=n.get("message_text"))}))
+                posted[rid] = post.get("time_created")
         for n in diff_new(state, "moodle:news", records):
+            if isinstance(posted[n["id"]], int) and 0 < posted[n["id"]] < now - cfg.get("news_max_age", NEWS_MAX_AGE):
+                continue  # stored above, not pushed
             url = n.get("url") or f"{base}/mod/forum/discuss.php?d={n['id']}"
             body = n.get("body") or ""
             alarm, hashtags = classify.badge(n["title"], clean_text(media.MOODLE_IMAGE_RE.sub("", body)))
@@ -611,7 +634,7 @@ def check_moodle(cfg: dict, state: State, tz: ZoneInfo) -> list[str]:
 
     # Grades -------------------------------------------------------------------
     if cfg.get("grades", True):
-        payload = run_json(["moodle", "grades", "list", "--json"], timeout_seconds=180)
+        payload = run_json(["moodle", "grades", "list", *ROWS, "--json"], timeout_seconds=180)
         records, seen_keys = [], {}
         for rec, ctx in walk(payload):
             name, grade = rec.get("name"), rec.get("grade")
@@ -665,6 +688,12 @@ ALLOWED_TELEGRAM_USERNAME = os.environ.get("TELEGRAM_ALLOWED_USERNAME", "").lstr
 _verified_chat: str | None = None
 
 
+def err_name(exc: BaseException) -> str:
+    """Error type plus HTTP status. Never the message or URL: Telegram URLs contain the bot token."""
+    code = getattr(exc, "code", None)
+    return f"{type(exc).__name__} {code}" if isinstance(code, int) else type(exc).__name__
+
+
 def verify_recipient() -> None:
     """Refuse to send anywhere except the owner's private chat (and username, when configured)."""
     global _verified_chat
@@ -679,7 +708,7 @@ def verify_recipient() -> None:
         with urllib.request.urlopen(url, timeout=20) as response:
             chat = json.loads(response.read().decode()).get("result") or {}
     except Exception as exc:
-        raise RuntimeError(f"Telegram recipient check failed: {type(exc).__name__}") from None
+        raise RuntimeError(f"Telegram recipient check failed: {err_name(exc)}") from None
     username = str(chat.get("username") or "").lower()
     if chat.get("type") != "private":
         raise RuntimeError(f"Refusing to send: chat {chat_id} is not a private chat")
@@ -718,7 +747,7 @@ def _telegram_post(text: str, html_mode: bool) -> None:
         detail = exc.read().decode(errors="replace")[:200]
         raise RuntimeError(f"Telegram HTTP {exc.code}: {detail}") from None
     except Exception as exc:
-        raise RuntimeError(f"Telegram request failed: {type(exc).__name__}") from None
+        raise RuntimeError(f"Telegram request failed: {err_name(exc)}") from None
     if not result.get("ok"):
         raise RuntimeError(f"Telegram rejected the message: {result.get('description')}")
 
@@ -1181,7 +1210,9 @@ def send_briefing(config_path: Path, database_path: Path, kind: str, dry_run: bo
     state = State(database_path)
     notes, live_due = [], None
     try:  # fresh Moodle list so finished tasks drop out of the briefing
-        live_due = as_list(run_json(["moodle", "due", "--days", "9", "--json"]))
+        live_due, complete = due_list(9)
+        if not complete:
+            live_due = None  # can't tell what is finished: use the last check's list instead
     except Exception as exc:
         notes.append(tr(f"ℹ️ Moodle 暂时读取失败（{type(exc).__name__}），截止列表来自上次检查",
                         f"ℹ️ Moodle could not be read just now ({type(exc).__name__}); deadlines are from the last check"))
@@ -1241,10 +1272,10 @@ def send_sample(config_path: Path) -> int:
             ed["units"] = [str(units[0]["id"])]
             state.mark_baselined(f"ed:threads:{units[0]['id']}")  # make the newest thread count as new
             lines.extend(check_ed(ed, state, tz))
-        news = as_list(run_json(["moodle", "news", "--json"]))[:1]
+        news, now_ts = as_list(run_json(NEWS_CMD))[:1], int(time.time())
         if news:
             md = {"preview_chars": cfg["preview_chars"], **cfg["moodle"], "keepalive": False, "grades": False,
-                  "due_days": 1}
+                  "due_days": 1, "news_max_age": now_ts}  # the sample shows the newest one however old it is
             state.mark_baselined("moodle:news")
             state.mark_baselined("moodle:due")
             original = run_json

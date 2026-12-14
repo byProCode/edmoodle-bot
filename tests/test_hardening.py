@@ -53,7 +53,8 @@ class OddInputs(unittest.TestCase):
                           "post": {"time_created": 1793245425, "message_text": "Applied 5: D4KP8"}}]}
         with tempfile.TemporaryDirectory() as d:
             st = monitor.State(Path(d) / "s.db")
-            got = codes.collect_moodle_codes({"ocr": False}, st, lambda c, timeout_seconds=120: news, TZ)
+            with patch.object(codes, "ANNOUNCE_DAYS", 36500):  # the post's fixed date keeps getting older
+                got = codes.collect_moodle_codes({"ocr": False}, st, lambda c, timeout_seconds=120: news, TZ)
         self.assertEqual([(c.unit, c.code) for c in got], [("Moodle", "D4KP8")])
         self.assertEqual(codes.unit_label("", "Ed 7"), "Ed 7")
         self.assertEqual(codes.unit_label("abc1001 - Semester 1", "x"), "ABC1001")

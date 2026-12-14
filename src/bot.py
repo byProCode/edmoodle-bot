@@ -245,7 +245,7 @@ def main() -> int:
             res = api("getUpdates", {"timeout": 50, "allowed_updates": json.dumps(["message"]),
                                      **({"offset": offset} if offset else {})})
         except Exception as exc:
-            print(f"poll error: {type(exc).__name__}", file=sys.stderr, flush=True)
+            print(f"poll error: {monitor.err_name(exc)}", file=sys.stderr, flush=True)
             time.sleep(10)
             continue
         for upd in res.get("result") or []:

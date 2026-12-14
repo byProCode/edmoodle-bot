@@ -74,10 +74,25 @@ class Collection(unittest.TestCase):
                "https://learning.monash.edu/b.png": ["Applied Friday, 30 Oct 01 8:00AM RJNEX"]}
         with tempfile.TemporaryDirectory() as d:
             st = monitor.State(Path(d) / "s.db")
-            with patch.object(codes, "fetch_image", lambda u: u.encode()), patch.object(codes, "ocr_texts", lambda data: ocr[data.decode()]):
+            with patch.object(codes, "fetch_image", lambda u: u.encode()), patch.object(codes, "ocr_texts", lambda data: ocr[data.decode()]), \
+                    patch.object(codes, "ANNOUNCE_DAYS", 36500):  # the fixed dates above keep getting older
                 got = codes.collect_moodle_codes({}, st, lambda c, timeout_seconds=120: news, None)
                 self.assertEqual(sorted((c.kind, c.number, c.code) for c in got), [("applied", 1, "RJNEX"), ("seminar", 2, "9FHLU")])
                 self.assertEqual(codes.collect_moodle_codes({}, st, lambda c, timeout_seconds=120: news, None), [])  # unchanged post
+
+    def test_old_post_read_late_is_stored_but_not_announced(self):
+        news = {"news": [{"id": 7, "name": "Attendance Code (Week 1)", "unit_code": "ABC1004 - x",
+                          "post": {"time_created": 1793245425, "message_text": "Attendance codes\nApplied Friday, 30 Oct 01 8:00AM RJNEX"}}]}
+        cmds = []
+        def rj(cmd, timeout_seconds=120):
+            cmds.append(cmd)
+            return news
+        with tempfile.TemporaryDirectory() as d:
+            st = monitor.State(Path(d) / "s.db")
+            with patch.object(codes, "ANNOUNCE_DAYS", -36500):  # whatever today is, the class counts as long past
+                self.assertEqual(codes.collect_moodle_codes({}, st, rj, None), [])
+            self.assertEqual([c.code for c in codes.stored_codes(st)], ["RJNEX"])
+        self.assertIn("--limit", cmds[0])
 
     def test_vote_prefers_five_chars(self):
         with patch.object(codes, "fetch_image", lambda u: b"x"), patch.object(codes, "ocr_texts", lambda d: ["Applied 5 K7DHIX", "Applied 5 K7DHX"]):

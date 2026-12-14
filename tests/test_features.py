@@ -43,6 +43,89 @@ class Submission(unittest.TestCase):
             self.assertIn("A1", text); self.assertIn("草稿", text); self.assertIn("⚠️", text)
 
 
+class CutOffLists(unittest.TestCase):
+    """moodle-cli returns 20 rows by default; a task missing from a cut-off list is not finished work."""
+    TZ = monitor.ZoneInfo("Asia/Kuala_Lumpur")
+    CFG = {"keepalive": False, "news": False, "grades": False, "materials": False, "reminder_hours": []}
+
+    def tasks(self, n):
+        return [{"id": i, "activity_id": i, "name": f"Task {i}", "type": "quiz", "unit_code": "ABC1001 - x",
+                 "due_at": int(time.time()) + 10 * 86400 + i} for i in range(1, n + 1)]
+
+    def cli(self, tasks, cap=10 ** 6):
+        """Behaves like moodle-cli: --limit rows (20 by default, at most `cap`) plus the real total."""
+        def run(cmd, timeout_seconds=120):
+            if cmd[:2] == ["moodle", "due"]:
+                monitor.validate_command(cmd)
+                limit = int(cmd[cmd.index("--limit") + 1]) if "--limit" in cmd else 20
+                return {"due": tasks[:min(limit, cap)], "total": len(tasks)}
+            return {}
+        return run
+
+    def open_titles(self, st):
+        import digest
+        return {d["title"] for d in digest.deadlines(st, self.TZ) if not d["done"]}
+
+    def test_more_than_twenty_tasks_are_all_open(self):
+        with tempfile.TemporaryDirectory() as d:
+            st = monitor.State(Path(d) / "s.db")
+            with patch.object(monitor, "run_json", self.cli(self.tasks(27))):
+                monitor.check_moodle(self.CFG, st, self.TZ)
+            self.assertEqual(len(self.open_titles(st)), 27)
+
+    def test_cut_off_list_does_not_finish_tasks(self):
+        with tempfile.TemporaryDirectory() as d:
+            st = monitor.State(Path(d) / "s.db")
+            with patch.object(monitor, "run_json", self.cli(self.tasks(27))):
+                monitor.check_moodle(self.CFG, st, self.TZ)
+            with patch.object(monitor, "run_json", self.cli(self.tasks(27), cap=20)):
+                monitor.check_moodle(self.CFG, st, self.TZ)
+            self.assertEqual(len(self.open_titles(st)), 27)
+            with patch.object(monitor, "run_json", self.cli(self.tasks(5))):  # a complete list still finishes tasks
+                monitor.check_moodle(self.CFG, st, self.TZ)
+            self.assertEqual(len(self.open_titles(st)), 5)
+
+    def test_old_announcement_seen_late_is_not_pushed(self):
+        def post(i, age):
+            return {"id": i, "name": f"Post {i}", "unit_code": "ABC1001 - x",
+                    "post": {"time_created": int(time.time()) - age, "message_text": "hello"}}
+        news = [post(1, 60)]
+        with tempfile.TemporaryDirectory() as d:
+            st = monitor.State(Path(d) / "s.db")
+            run = lambda cmd, timeout_seconds=120: {"news": news} if cmd[:2] == ["moodle", "news"] else {}
+            with patch.object(monitor, "run_json", run):
+                monitor.check_moodle({**self.CFG, "news": True, "images": False}, st, self.TZ)
+                news += [post(2, 60), post(3, 30 * 86400)]
+                text = "\n".join(monitor.check_moodle({**self.CFG, "news": True, "images": False}, st, self.TZ))
+        self.assertIn("Post 2", text)
+        self.assertNotIn("Post 3", text)
+
+    def test_briefing_ignores_a_cut_off_list(self):
+        """With a partial live list nothing can be called finished: the briefing uses the last check instead."""
+        import digest
+        seen = []
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "c.json"; cfg.write_text("{}")
+            for cap in (10 ** 6, 20):
+                with patch.object(monitor, "run_json", self.cli(self.tasks(27), cap)), \
+                        patch.object(digest, "briefing", lambda *a, **k: seen.append(a[4]) or "x"), \
+                        patch.object(monitor, "telegram_send", lambda t: None):
+                    monitor.send_briefing(cfg, Path(d) / "s.db", "weekly", False)
+        self.assertEqual(len(seen[0]), 27)
+        self.assertIsNone(seen[1])
+
+    def test_sample_shows_the_newest_announcement_even_if_old(self):
+        news = [{"id": 1, "name": "Old post", "unit_code": "ABC1001 - x",
+                 "post": {"time_created": int(time.time()) - 30 * 86400, "message_text": "hello"}}]
+        sent = []
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "c.json"; cfg.write_text("{}")
+            run = lambda cmd, timeout_seconds=120: {"news": news} if cmd[:2] == ["moodle", "news"] else []  # noqa: E731
+            with patch.object(monitor, "run_json", run), patch.object(monitor, "telegram_send", sent.append):
+                monitor.send_sample(cfg)
+        self.assertIn("Old post", "\n".join(sent))
+
+
 class Materials(unittest.TestCase):
     def test_new_material_once(self):
         with tempfile.TemporaryDirectory() as d:
@@ -112,6 +195,14 @@ class AutoWeights(unittest.TestCase):
             st.put("moodle:grades", "b", {"unit": "ABC1003", "name": "Assessment 1 (Weight: 20%)", "grade": "6", "range": "0–10"})
             units, _ = digest.grade_summary(st, {})
             self.assertAlmostEqual(units[0]["mark"], 60.0); self.assertIn("20%", units[0]["basis"])
+
+
+class ErrorNames(unittest.TestCase):
+    def test_http_status_is_shown_but_never_the_url(self):
+        import urllib.error
+        exc = urllib.error.HTTPError("https://api.telegram.org/botSECRET/getChat", 502, "Bad Gateway", {}, None)
+        self.assertEqual(monitor.err_name(exc), "HTTPError 502")
+        self.assertEqual(monitor.err_name(TimeoutError("x")), "TimeoutError")
 
 
 if __name__ == "__main__":
