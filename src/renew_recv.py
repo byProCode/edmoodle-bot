@@ -119,6 +119,8 @@ def okta(value: str) -> dict:
         lines.append(t("✓ OnTrack 已续期", "✓ OnTrack renewed"))
     except Exception as exc:
         lines.append(t("⚠️ OnTrack 续期失败：", "⚠️ OnTrack renewal failed: ") + type(exc).__name__)
+    import extensions
+    lines += extensions.okta_renewed()
     notify("\n".join(lines))
     return result("okta", "installed", "; ".join(lines[1:]))
 

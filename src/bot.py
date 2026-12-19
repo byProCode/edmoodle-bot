@@ -25,6 +25,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import monitor  # noqa: E402
 import digest  # noqa: E402
+import extensions  # noqa: E402
 import health  # noqa: E402
 import paths  # noqa: E402
 from i18n import t as tr  # noqa: E402
@@ -48,7 +49,9 @@ COMMAND_TEXT = [  # (command, Chinese, English)
 
 
 def commands() -> list[tuple[str, str]]:
-    return [(c, tr(zh, en)) for c, zh, en in COMMAND_TEXT]
+    own = {c for c, _, _ in COMMAND_TEXT}
+    return [(c, tr(zh, en)) for c, zh, en in COMMAND_TEXT] + [
+        (c, tr(zh, en)) for c, (zh, en, _) in extensions.commands().items() if c not in own]
 
 
 def api(method: str, params: dict | None = None, timeout: int = 70) -> dict:
@@ -66,11 +69,13 @@ def load():
 
 
 def cmd_today(cfg, tz, state):
-    return digest.briefing("daily", state, tz, monitor.esc, None, None, cfg["moodle"].get("grade_weights") or {}, cfg["codes"])
+    return digest.briefing("daily", state, tz, monitor.esc, None, None, cfg["moodle"].get("grade_weights") or {}, cfg["codes"],
+                           extensions.briefing("daily", cfg, state, tz, monitor.esc))
 
 
 def cmd_week(cfg, tz, state):
-    text = digest.briefing("weekly", state, tz, monitor.esc, None, None, cfg["moodle"].get("grade_weights") or {}, cfg["codes"])
+    text = digest.briefing("weekly", state, tz, monitor.esc, None, None, cfg["moodle"].get("grade_weights") or {}, cfg["codes"],
+                           extensions.briefing("weekly", cfg, state, tz, monitor.esc))
     return text.replace("下周概览", "未来 7 天", 1).replace("Next week", "The next 7 days", 1)
 
 
@@ -197,6 +202,7 @@ def cmd_okta(cfg, tz, cookie: str) -> str:
                      + (tr(f"，标注有效到 {exp.astimezone(tz):%m/%d}", f", valid until {exp.astimezone(tz):%m/%d}") if exp else ""))
     except Exception as exc:
         lines.append(tr("⚠️ OnTrack 续期失败：", "⚠️ OnTrack renewal failed: ") + monitor.esc(str(exc)[:120]))
+    lines += extensions.okta_renewed()
     return "\n".join(lines)
 
 
@@ -208,7 +214,9 @@ HELP_GROUPS = [(("📅 日程", "📅 Schedule"), ["today", "week", "due", "code
 def cmd_help(cfg, tz, state):
     desc = dict(commands())
     out = [tr("🤖 <b>指令</b>", "🤖 <b>Commands</b>")]
-    for title, names in HELP_GROUPS:
+    shown = {n for _, names in HELP_GROUPS for n in names}
+    more = [n for n in desc if n not in shown]
+    for title, names in HELP_GROUPS + ([(("🧩 扩展", "🧩 Extensions"), more)] if more else []):
         out.append(f"\n<b>{tr(*title)}</b>")
         out += [f"/{n} — {desc[n]}" for n in names if n in desc]
     return "\n".join(out)
@@ -280,7 +288,7 @@ def main() -> int:
                 except Exception as exc:
                     print(f"reply error: {type(exc).__name__}", file=sys.stderr, flush=True)
                 continue
-            handler = HANDLERS.get(name)
+            handler = HANDLERS.get(name) or (extensions.commands().get(name) or (None,))[-1]
             if not handler:
                 try:
                     monitor.telegram_send(tr("不认识这个指令，发 /help 看看可用的指令。", "Unknown command. Send /help for the list."))

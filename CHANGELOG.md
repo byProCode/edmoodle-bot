@@ -5,9 +5,15 @@ All notable changes to this project are listed here. Versions follow [Semantic V
 ## [Unreleased]
 
 ### Added
+- Extensions: your own checks, briefing blocks, calendar events and commands can live in
+  `~/monash-monitor/extensions/`, outside this repository. See [docs/extensions.md](docs/extensions.md).
 - `outage_minutes` (default 30): how long a site may be slow or unreachable before you are told.
 
 ### Fixed
+- Grades: when Moodle refuses one unit's grade report (e.g. a support site), the other units are still read instead
+  of the whole check failing.
+- Attendance codes in images: each code is also read on its own, which fixes codes in table rows that wrap onto two
+  lines. "Seminar" rows split across lines are recognised. `/code` still says when the two reads disagree.
 - A short Ed or Moodle outage no longer sends "check failed" and then "working again" every time. A network error,
   HTTP 5xx or 429 from the CLI is tried once more after 5 seconds (at most 4 retries in 10 minutes), and an
   outage is reported once, only after it has lasted `outage_minutes`. Login problems and other errors are still

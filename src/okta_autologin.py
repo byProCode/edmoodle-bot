@@ -261,6 +261,8 @@ def install(res, full: bool) -> list[str]:
             lines.append("OnTrack ✓")
         except Exception as exc:
             lines.append(f"OnTrack ✗ {type(exc).__name__}")
+        import extensions
+        lines += extensions.okta_renewed()
     moodle = [c for c in res.cookies if c.name.startswith("MoodleSession")]
     if moodle:
         code, _ = renew_recv.moodle_cli(["auth", "login", "--paste"], stdin=f"{moodle[0].name}={moodle[0].value}\n")

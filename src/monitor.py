@@ -39,6 +39,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import classify  # noqa: E402  (local module)
+import extensions  # noqa: E402
 import media  # noqa: E402
 import paths  # noqa: E402
 import i18n  # noqa: E402
@@ -111,7 +112,7 @@ def esc(value: Any) -> str:
 def load_config(config_path: Path) -> dict:
     """config.json merged over DEFAULT_CONFIG; also sets the message language."""
     user_cfg = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
-    cfg = deep_merge(DEFAULT_CONFIG, user_cfg)
+    cfg = deep_merge({**DEFAULT_CONFIG, **extensions.defaults(DEFAULT_CONFIG)}, user_cfg)
     i18n.set_language(cfg.get("language"))
     return cfg
 
@@ -162,6 +163,38 @@ def due_list(days: int) -> tuple[list[dict], bool]:
     items = as_list(payload)
     total = payload.get("total") if isinstance(payload, dict) else None
     return items, not isinstance(total, int) or total <= len(items)
+
+
+FORBIDDEN_RE = re.compile(r'"code":\s*"not_found"|do not currently have permissions', re.I)
+
+
+def grade_reports() -> Any:
+    """Grades of every unit. Moodle refusing one unit's report (a hub or support site that closed its
+    gradebook) makes the all-units call fail as a whole, so then read unit by unit and skip that one."""
+    cmd = ["moodle", "grades", "list", *ROWS, "--json"]
+    try:
+        return run_json(cmd, timeout_seconds=180)
+    except (AuthFailure, TemporaryFailure):
+        raise
+    except RuntimeError as exc:
+        if not FORBIDDEN_RE.search(str(exc)):
+            raise
+    reports, skipped = [], []
+    for unit in as_list(run_json(["moodle", "units", "--json"])):
+        uid = first(unit, "id", "unit_id")
+        if not uid:
+            continue
+        try:
+            reports.append(run_json(["moodle", "grades", "list", str(uid), *ROWS, "--json"], timeout_seconds=180))
+        except (AuthFailure, TemporaryFailure):
+            raise
+        except RuntimeError as exc:
+            if not FORBIDDEN_RE.search(str(exc)):
+                raise
+            skipped.append(str(first(unit, "code", "name", default=uid)))
+    print(f"WARN moodle grades: no access to {', '.join(skipped) or 'one unit'}; read the others one by one",
+          file=sys.stderr)
+    return reports
 
 
 def clean_text(text: Any) -> str:
@@ -671,7 +704,7 @@ def check_moodle(cfg: dict, state: State, tz: ZoneInfo) -> list[str]:
 
     # Grades -------------------------------------------------------------------
     if cfg.get("grades", True):
-        payload = run_json(["moodle", "grades", "list", *ROWS, "--json"], timeout_seconds=180)
+        payload = grade_reports()
         records, seen_keys = [], {}
         for rec, ctx in walk(payload):
             name, grade = rec.get("name"), rec.get("grade")
@@ -1107,6 +1140,10 @@ def monitor(config_path: Path, database_path: Path, dry_run: bool = False, only:
 
     checks = [("ed", check_ed), ("moodle", check_moodle), ("codes", check_codes),
               ("ontrack", check_ontrack), ("exams", check_exams), ("health", check_health)]
+    for ext in extensions.active(DEFAULT_CONFIG):
+        if hasattr(ext, "check"):
+            checks.append((ext.NAME, lambda section, state, tz, ext=ext: ext.check(
+                section, state, tz, run_json=run_json, esc=esc, dry_run=dry_run) or []))
     for name, fn in checks:
         section = cfg.get(name, {})
         if not section.get("enabled", True) or (only and only != name):
@@ -1248,7 +1285,7 @@ def calendar_token() -> str:
 
 def refresh_calendar(cfg: dict, state: State, tz: ZoneInfo) -> Path:
     import digest as digest_mod
-    content = digest_mod.build_ics(state, tz)
+    content = digest_mod.build_ics(state, tz, extensions.events(cfg, state, tz))
     path = Path(cfg["calendar"]["dir"]) / f"{calendar_token()}.ics"
     if digest_mod.write_ics(path, content):
         print(f"calendar updated: {content.count('BEGIN:VEVENT')} events")
@@ -1274,7 +1311,8 @@ def send_briefing(config_path: Path, database_path: Path, kind: str, dry_run: bo
             notes.append(health.login_line(health.login_status(run_json), esc))
         except Exception as exc:
             notes.append(tr(f"登录状态检查失败（{type(exc).__name__}）", f"Login check failed ({type(exc).__name__})"))
-    text = digest_mod.briefing(kind, state, tz, esc, live_due, notes, cfg["moodle"].get("grade_weights") or {}, cfg["codes"])
+    text = digest_mod.briefing(kind, state, tz, esc, live_due, notes, cfg["moodle"].get("grade_weights") or {}, cfg["codes"],
+                               extensions.briefing(kind, cfg, state, tz, esc))
     for part in split_message(text):  # the weekly briefing can pass Telegram's 4096-character limit
         if dry_run:
             print(part)
@@ -1289,7 +1327,8 @@ def main() -> int:
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--database", type=Path, required=True)
     parser.add_argument("--dry-run", action="store_true", help="print instead of sending to Telegram")
-    parser.add_argument("--only", choices=["ed", "moodle", "codes", "ontrack", "exams", "health"])
+    parser.add_argument("--only", choices=["ed", "moodle", "codes", "ontrack", "exams", "health",
+                                                 *(m.NAME for m in extensions.active(DEFAULT_CONFIG) if hasattr(m, "check"))])
     parser.add_argument("--test-telegram", action="store_true", help="send a test message and exit")
     parser.add_argument("--sample", action="store_true", help="send the newest Ed thread / Moodle notice as a format sample")
     parser.add_argument("--briefing", choices=["daily", "weekly"], help="send the daily / weekly briefing and exit")

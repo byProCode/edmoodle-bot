@@ -31,7 +31,7 @@ ACTIVITY = r"(Workshop|Applied|Seminar|Lecture|Tutorial|Laboratory|Lab|Studio|Pr
 MONTHS = {m: i for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
 WEEKDAY = r"(?:Mon|Tue|Tues|Wed|Thu|Thur|Thurs|Fri|Sat|Sun)[a-z]*\.?"
 # OCR of the code tables sometimes clips the first word of a row ("Worksh", "orkshop")
-ROW_ACTIVITY = r"(Workshop|Worksh|orkshop|Applied|Seminar|Lecture|Tutorial|Laboratory|Lab|Studio|Practical|Pass)"
+ROW_ACTIVITY = r"(Workshop|Worksh|orkshop|Applied|Seminar|Semi|eminar|Lecture|Tutorial|Laboratory|Lab|Studio|Practical|Pass)"
 TIME_RE = r"(\d{1,2})[:.](\d{2})\s*([ap])\.?m\b\.?"
 STOP_WORDS = {"AM", "PM", "OCT", "NOV", "DEC", "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP",
               "WEEK", "CODE", "CODES", "CLASS", "ROOM"}
@@ -95,7 +95,8 @@ def other_readings(c: "Code") -> list[str]:
 
 def norm_kind(kind: str) -> str:
     kind = kind.lower()
-    return {"laboratory": "lab", "worksh": "workshop", "orkshop": "workshop"}.get(kind, kind)
+    return {"laboratory": "lab", "worksh": "workshop", "orkshop": "workshop",
+            "semi": "seminar", "eminar": "seminar"}.get(kind, kind)
 
 
 def norm_time(text: str | None) -> str | None:
@@ -269,19 +270,83 @@ def ocr_texts(data: bytes | None) -> list[str]:
     return texts
 
 
+CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"  # what the site issues (see MISREADS)
+CELL_CODE_RE = re.compile(f"[{CODE_ALPHABET}]{{5}}")
+
+
+def _tesseract(image, *args: str) -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "i.png"
+        image.save(path)
+        return subprocess.run(["tesseract", str(path), "-", *args], capture_output=True, text=True,
+                              timeout=90, check=False).stdout
+
+
+def ocr_cells(data: bytes | None) -> str | None:
+    """The page read again with every code-like word re-read on its own.
+
+    Read with the rest of a table, a code in a cell whose row wraps onto two lines ("Wednesday, 16" /
+    "Dec") sits off the row's baseline and comes out wrong ("K4WTR" as "KAWTR") or as junk ("7M9ZJ"
+    as "oM97)"). Cut out on its own, enlarged and limited to the code alphabet, it reads right.
+    """
+    if not data:
+        return None
+    try:
+        import io
+        from PIL import Image, ImageOps
+        im = ImageOps.grayscale(Image.open(io.BytesIO(data)).convert("RGB"))
+        big = im.resize((im.width * 2, im.height * 2), Image.LANCZOS)
+        lines: dict[tuple, list[str]] = {}
+        for row in _tesseract(big, "--psm", "6", "tsv").splitlines()[1:]:
+            col = row.split("\t")
+            if len(col) < 12 or not col[11].strip():
+                continue
+            word = col[11].strip()
+            bare = word.strip(".,;:()[]{}|'\"")
+            if (4 <= len(bare) <= 6 and bare.isalnum() and ":" not in word
+                    and (any(ch.isdigit() for ch in bare) or bare.isupper())):
+                left, top, width, height = (int(x) for x in col[6:10])
+                pad = 12
+                cell = big.crop((max(0, left - pad), max(0, top - pad),
+                                 min(big.width, left + width + pad), min(big.height, top + height + pad)))
+                cell = cell.resize((cell.width * 2, cell.height * 2), Image.LANCZOS)
+                again = _tesseract(cell, "--psm", "7", "-c", f"tessedit_char_whitelist={CODE_ALPHABET}").strip()
+                if CELL_CODE_RE.fullmatch(again):
+                    word = again
+            lines.setdefault((col[2], col[3], col[4]), []).append(word)
+        return "\n".join(" ".join(words) for words in lines.values())
+    except Exception as exc:
+        print(f"WARN ocr cells: {type(exc).__name__}", file=sys.stderr)
+        return None
+
+
 def codes_from_images(urls: list[str], unit: str, source: str, posted: int, ref_year: int, tz=None) -> list["Code"]:
-    """Parse every OCR pass and vote; prefer the usual 5-character code when passes disagree."""
+    """Parse every OCR pass and vote; prefer the usual 5-character code when passes disagree.
+
+    A code re-read on its own (ocr_cells) wins over the page-wide reads; when they disagree, what the
+    page-wide read saw is kept in `raw`, so the reminder says the image was hard to read."""
     from collections import defaultdict
     merged: list[Code] = []
     for url in urls:
+        data = fetch_image(url)
         votes: dict[tuple, list[Code]] = defaultdict(list)
-        for text in ocr_texts(fetch_image(url)):
+        for text in ocr_texts(data):
             for c in parse_codes(text, unit, source, posted, ref_year, tz):
                 votes[(c.kind, c.number, c.day)].append(c)
-        for options in votes.values():
-            ranked = sorted(options, key=lambda c: (-sum(o.code == c.code for o in options),
-                                                    len(c.code) != 5, options.index(c)))
-            merged.append(corrected(ranked[0]))  # typed codes (parse_codes) are never rewritten
+        cells = {(c.kind, c.number, c.day): c for c in parse_codes(ocr_cells(data) or "", unit, source, posted, ref_year, tz)
+                 if CELL_CODE_RE.fullmatch(c.code)}
+        for key in [*votes, *(k for k in cells if k not in votes)]:
+            options, cell = votes.get(key, []), cells.get(key)
+            best = None
+            if options:
+                ranked = sorted(options, key=lambda c: (-sum(o.code == c.code for o in options),
+                                                        len(c.code) != 5, options.index(c)))
+                best = corrected(ranked[0])  # typed codes (parse_codes) are never rewritten
+            if cell:
+                if best and best.code != cell.code:
+                    cell.raw = best.raw or best.code
+                best = cell
+            merged.append(best)
     return merged
 
 

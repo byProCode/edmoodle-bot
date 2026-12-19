@@ -259,5 +259,28 @@ class OcrMisreads(unittest.TestCase):
         self.assertEqual(len(codes.stored_codes(self.st)), 1)
 
 
+class CellReads(unittest.TestCase):
+    """A code re-read on its own (ocr_cells) beats the page-wide OCR passes."""
+    def read(self, page, cells):
+        with patch.object(codes, "fetch_image", lambda u: b"x"), patch.object(codes, "ocr_texts", lambda d: [page, page]), \
+                patch.object(codes, "ocr_cells", lambda d: cells):
+            return codes.codes_from_images(["https://x/i.png"], "ABC1002", "Moodle ABC1002（图片）", 1793000000, 2026, TZ)
+
+    def test_the_cell_wins_and_the_doubt_is_kept(self):
+        [c] = self.read("Applied 5 KAWTR", "Applied 5 K4WTR")
+        self.assertEqual((c.code, c.raw), ("K4WTR", "KAWTR"))
+
+    def test_agreement_leaves_no_doubt(self):
+        [c] = self.read("Applied 5 K4WTR", "Applied 5 K4WTR")
+        self.assertEqual((c.code, c.raw), ("K4WTR", None))
+
+    def test_no_cells_and_cell_only(self):
+        self.assertEqual(self.read("Applied 5 K4WTR", None)[0].code, "K4WTR")
+        self.assertEqual(self.read("", "Applied 5 K4WTR")[0].code, "K4WTR")
+
+    def test_clipped_seminar(self):
+        self.assertEqual([codes.norm_kind(k) for k in ("Semi", "eminar", "Seminar")], ["seminar"] * 3)
+
+
 if __name__ == "__main__":
     unittest.main()
