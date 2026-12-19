@@ -477,7 +477,8 @@ def task_block(items: list[dict], now: datetime, esc: Callable, title: str, empt
 # ---------------------------------------------------------------- briefing
 
 def briefing(kind: str, state, tz, esc: Callable, live_due: list[dict] | None = None,
-             notes: list[str] | None = None, weights: dict | None = None, codes_cfg: dict | None = None) -> str:
+             notes: list[str] | None = None, weights: dict | None = None, codes_cfg: dict | None = None,
+             extra: list[str] | None = None) -> str:
     now = datetime.now(tz)
     today = now.date()
     days = 1 if kind == "daily" else 7
@@ -488,7 +489,7 @@ def briefing(kind: str, state, tz, esc: Callable, live_due: list[dict] | None = 
                 f"☀️ <b>Morning briefing · {weekday(today.weekday())} {today.day}/{today.month}</b>") if kind == "daily"
              else tr(f"🗓 <b>下周概览 · {start.month}/{start.day} – {last.month}/{last.day}</b>",
                      f"🗓 <b>Next week · {start.day}/{start.month} – {last.day}/{last.month}</b>"))
-    parts = [title]
+    parts = [title, *(extra or [])]  # extra: blocks from extensions
 
     # attendance codes posted for classes in this window (reminder only, never submitted)
     if codes_cfg and codes_cfg.get("enabled", True):
@@ -580,12 +581,12 @@ def _utc(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
-def build_ics(state, tz) -> str:
-    """Deadlines (Moodle, Ed lessons, OnTrack target dates) and exams as an iCalendar feed."""
+def build_ics(state, tz, extra: list[str] | None = None) -> str:
+    """Deadlines (Moodle, Ed lessons, OnTrack target dates) and exams as an iCalendar feed, plus extensions' events."""
     stamp = _utc(datetime.now(tz))
     lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//monash-monitor//CN", "CALSCALE:GREGORIAN",
              "METHOD:PUBLISH", "X-WR-CALNAME:" + tr("Monash 截止与考试", "Monash deadlines and exams"), f"X-WR-TIMEZONE:{tz}",
-             "REFRESH-INTERVAL;VALUE=DURATION:PT1H", "X-PUBLISHED-TTL:PT1H"]
+             "REFRESH-INTERVAL;VALUE=DURATION:PT1H", "X-PUBLISHED-TTL:PT1H", *(extra or [])]
 
     try:
         import portal

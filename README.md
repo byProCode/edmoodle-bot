@@ -86,7 +86,7 @@ deploy/     systemd units and an optional nginx config for the calendar feed
 examples/   config.example.json, telegram.env.example
 renew/      optional Mac side of the login renewal: Chrome extension + launchd agent
 tests/      unit tests (no network, no accounts)
-docs/       images for this README
+docs/       images for this README, extensions.md
 ```
 
 ## Requirements
@@ -113,6 +113,7 @@ The code expects one directory, `$MONASH_MONITOR_HOME` (default `~/monash-monito
   data/      state.sqlite3 (created on first run)
   secrets/   telegram.env, ontrack.env, okta.cookie, portal.json, calendar.token, keyring/  (mode 0600)
   files/     archived Moodle files
+  extensions/  your own add-ons (optional, see docs/extensions.md)
 ```
 
 ```bash

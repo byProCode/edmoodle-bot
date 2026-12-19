@@ -284,6 +284,63 @@ class ErrorNames(unittest.TestCase):
         self.assertEqual(monitor.err_name(TimeoutError("x")), "TimeoutError")
 
 
+class GradesWithAClosedUnit(unittest.TestCase):
+    FORBIDDEN = 'moodle grades list: exit 4: {"ok":false,"error":{"code":"not_found","message":"Sorry, but you do not currently have permissions to do that"}}'
+
+    def report(self, uid, code, grade):
+        return {"grades": [{"unit_id": uid, "code": code, "graded": 1, "items": [
+            {"id": uid * 10, "name": "Quiz 1", "type": "quiz", "grade": grade, "range": "0-10"}]}]}
+
+    def run_cli(self, fail_all_units=True, fail_one=None):
+        calls = []
+        def rj(cmd, timeout_seconds=120):
+            calls.append(cmd)
+            if cmd[:2] == ["moodle", "units"]:
+                return {"units": [{"id": 1, "code": "ABC1001 - October"}, {"id": 2, "code": "Hub"},
+                                  {"id": 3, "code": "ABC1003 - October"}]}
+            if cmd[:3] == ["moodle", "grades", "list"]:
+                unit = cmd[3] if cmd[3].isdigit() else None
+                if unit is None:
+                    if fail_all_units:
+                        raise RuntimeError(self.FORBIDDEN)
+                    return {"grades": self.report(1, "ABC1001", "8")["grades"] + self.report(3, "ABC1003", "9")["grades"]}
+                if unit == "2":
+                    raise (fail_one or RuntimeError(self.FORBIDDEN))
+                return self.report(int(unit), {"1": "ABC1001", "3": "ABC1003"}[unit], "8" if unit == "1" else "9")
+            return []
+        return rj, calls
+
+    def test_a_closed_unit_is_skipped_and_the_rest_still_read(self):
+        rj, calls = self.run_cli()
+        with patch.object(monitor, "run_json", rj):
+            payload = monitor.grade_reports()
+        grades = sorted((ctx["unit"], rec["grade"]) for rec, ctx in monitor.walk(payload) if rec.get("name") == "Quiz 1")
+        self.assertEqual(grades, [("ABC1001", "8"), ("ABC1003", "9")])
+        self.assertEqual(len([c for c in calls if c[:3] == ["moodle", "grades", "list"]]), 4)
+
+    def test_normal_case_is_a_single_call(self):
+        rj, calls = self.run_cli(fail_all_units=False)
+        with patch.object(monitor, "run_json", rj):
+            monitor.grade_reports()
+        self.assertEqual(len(calls), 1)
+
+    def test_other_failures_still_fail(self):
+        for exc in (monitor.AuthFailure("x"), monitor.TemporaryFailure("x"), RuntimeError("invalid JSON")):
+            rj, _ = self.run_cli(fail_one=exc)
+            with patch.object(monitor, "run_json", rj), self.assertRaises(type(exc)):
+                monitor.grade_reports()
+
+    def test_moodle_check_survives_a_closed_unit(self):
+        import tempfile
+        from pathlib import Path as _P
+        rj, _ = self.run_cli()
+        with tempfile.TemporaryDirectory() as d, patch.object(monitor, "run_json", rj):
+            st = monitor.State(_P(d) / "s.db")
+            cfg = {"keepalive": False, "news": False, "materials": False, "reminder_hours": []}
+            monitor.check_moodle(cfg, st, monitor.ZoneInfo("Asia/Kuala_Lumpur"))
+            self.assertEqual(len(list(st.db.execute("SELECT 1 FROM items WHERE source='moodle:grades'"))), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
 

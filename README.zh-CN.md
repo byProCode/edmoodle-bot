@@ -75,7 +75,7 @@ deploy/     systemd 服务文件，以及日历订阅可选的 nginx 配置
 examples/   config.example.json、telegram.env.example
 renew/      可选的自动续期 Mac 端：Chrome 扩展 + launchd 后台程序
 tests/      单元测试（不联网、不需要账号）
-docs/       README 用的图片
+docs/       README 用的图片、extensions.md（扩展说明）
 ```
 
 ## 运行要求
@@ -102,6 +102,7 @@ Pillow（`pip install pillow`）可选，能提高小截图的识别率。
   data/      state.sqlite3（第一次运行时创建）
   secrets/   telegram.env、ontrack.env、okta.cookie、portal.json、calendar.token、keyring/（权限 0600）
   files/     存档的 Moodle 文件
+  extensions/  你自己的扩展（可选，见 docs/extensions.md）
 ```
 
 ```bash

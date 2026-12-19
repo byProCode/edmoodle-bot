@@ -9,6 +9,7 @@ Everything lives under one directory, `$MONASH_MONITOR_HOME` (default `~/monash-
               okta-auth.env + okta-device-token (only with the optional okta_autologin; all 0600)
     venv-okta/  okta-auth for the optional okta_autologin (scripts/okta-auth-setup.sh)
     files/    Moodle files archived by unit and week
+    extensions/  your own add-ons, not part of this repository (optional, see extensions.py)
 """
 
 from __future__ import annotations
@@ -21,3 +22,4 @@ SECRETS = ROOT / "secrets"
 CONFIG = ROOT / "config/config.json"
 DATABASE = ROOT / "data/state.sqlite3"
 FILES = ROOT / "files"
+EXTENSIONS = ROOT / "extensions"
